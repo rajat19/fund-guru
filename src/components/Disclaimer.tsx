@@ -1,5 +1,6 @@
 import { AlertTriangle } from 'lucide-react';
 import { getLoadedDatasetGeneratedAt } from '@/services/firebaseService';
+import { formatDate } from '@/utils/format';
 
 /**
  * Site-wide disclaimer.
@@ -13,15 +14,7 @@ import { getLoadedDatasetGeneratedAt } from '@/services/firebaseService';
  * date reads as current, which is its own kind of misleading.
  */
 export function Disclaimer() {
-  const generatedAt = getLoadedDatasetGeneratedAt();
-
-  const asOf = generatedAt
-    ? new Date(generatedAt).toLocaleDateString('en-IN', {
-        day: 'numeric',
-        month: 'short',
-        year: 'numeric',
-      })
-    : null;
+  const asOf = formatDate(getLoadedDatasetGeneratedAt());
 
   return (
     <footer className="border-t border-border mt-8 px-4 md:px-8 py-6 text-xs text-muted-foreground space-y-2">

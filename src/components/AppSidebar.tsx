@@ -1,6 +1,7 @@
 import { User, PlusCircle, Briefcase, Target, BarChart3, ClipboardCheck, Home, TrendingUp, Shield, Wand2 } from 'lucide-react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
+import { Badge } from '@/components/ui/badge';
 
 import {
   Sidebar,
@@ -22,6 +23,8 @@ const mainItems = [
   { title: 'Evaluate Holdings', url: '/evaluate', icon: ClipboardCheck },
 ];
 
+// Design mocks on hardcoded sample data (see README). Labelled, not hidden:
+// whether they ship, get built, or get removed is the owner's call.
 const investmentItems = [
   { title: 'Portfolio', url: '/portfolio', icon: Briefcase },
   { title: 'SIP Management', url: '/sip', icon: PlusCircle },
@@ -65,15 +68,25 @@ export function AppSidebar() {
         {/* Investment Management */}
         {user && (
           <SidebarGroup>
-            <SidebarGroupLabel>Investment</SidebarGroupLabel>
+            <SidebarGroupLabel>Investment · sample data</SidebarGroupLabel>
             <SidebarGroupContent>
               <SidebarMenu>
                 {investmentItems.map((item) => (
                   <SidebarMenuItem key={item.title}>
                     <SidebarMenuButton asChild isActive={isActive(item.url)}>
-                      <NavLink to={item.url}>
+                      <NavLink to={item.url} title={`${item.title} (preview on sample data)`}>
                         <item.icon className="h-4 w-4" />
-                        {state !== 'collapsed' && <span>{item.title}</span>}
+                        {state !== 'collapsed' && (
+                          <>
+                            <span>{item.title}</span>
+                            <Badge
+                              variant="outline"
+                              className="ml-auto border-current px-1.5 py-0 text-[10px] font-normal text-inherit opacity-70"
+                            >
+                              Preview
+                            </Badge>
+                          </>
+                        )}
                       </NavLink>
                     </SidebarMenuButton>
                   </SidebarMenuItem>
