@@ -317,7 +317,7 @@ export const getFundById = async (id: string): Promise<MutualFund | null> => {
 
     return null;
   } catch (error) {
-    console.error(`❌ Error fetching fund ${id}:`, error);
+    console.error('❌ Error fetching fund %s:', id, error);
     throw error;
   }
 };
