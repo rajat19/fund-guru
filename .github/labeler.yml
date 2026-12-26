@@ -1,0 +1,18 @@
+# Path-based labels applied to pull requests by .github/workflows/label.yml.
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: '**/*.md'
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - package.json
+          - pnpm-lock.yaml
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file: '.github/**'
+
+data:
+  - changed-files:
+      - any-glob-to-any-file: 'public/data/**'
