@@ -16,9 +16,10 @@ on:
     - cron: '30 2 * * 6'
   workflow_dispatch:
 
+# Read-only by default. Only the `refresh` job, which pushes a branch and opens
+# a pull request, asks for write access.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: refresh-data
@@ -36,6 +37,9 @@ defaults:
 jobs:
   refresh:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     # A full sync takes 15-20 minutes; the failure budget aborts a bad one early.
     timeout-minutes: 60
     steps:
@@ -120,8 +124,6 @@ jobs:
   # stays red when the refresh above fails or its pull request sits unmerged.
   staleness:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v7
 
