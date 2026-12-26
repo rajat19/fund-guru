@@ -537,12 +537,29 @@ A healthy run loses about 1% of per-scheme requests, which is why 5% is the line
 Groww delisted a block of schemes — re-run with a higher limit, for example
 `pnpm sync:data --max-count-drop 0.3`.
 
-`pnpm verify:dataset` runs in CI and fails the build if the file is missing, malformed, older than
-45 days, holds fewer than 1,000 funds (`--min-funds`), or has a 1Y return for fewer than 75% of
-them — so a sample written over the real file, or a silent fallback to Firestore, becomes a red build
-instead of a surprise. Given `--baseline <dir>` it also compares against a previous dataset and fails
-on a fund-count drop over 10% or a coverage drop (1Y returns, holdings) over 10 points; the refresh
-workflow passes the committed files as that baseline.
+`pnpm verify:dataset` runs in CI and fails the build if the file is missing, malformed, holds fewer
+than 1,000 funds (`--min-funds`), or has a 1Y return for fewer than 75% of them — so a sample written
+over the real file, or a silent fallback to Firestore, becomes a red build instead of a surprise.
+Given `--baseline <dir>` it also compares against a previous dataset and fails on a fund-count drop
+over 10% or a coverage drop (1Y returns, holdings) over 10 points; the refresh workflow passes the
+committed files as that baseline.
+
+A dataset older than 45 days (`--max-age-days`) fails too, except in the deploy, which passes
+`--age-warn-only` and shows a warning annotation instead: old data should not stop a code fix from
+shipping. The age limit is enforced by the `staleness` job in
+[`refresh-data.yml`](.github/workflows/refresh-data.yml), which runs on the same weekly schedule and
+stays red until a refresh is merged.
+
+### CI and deploy
+
+[`deploy.yml`](.github/workflows/deploy.yml) runs typecheck, lint, tests, `verify:dataset` and the
+build on every pull request and on every push to `main`. Only a push to `main` or a manual run
+deploys. After deploying it fetches the live page and `data/funds.json`, and fails unless both return
+200 and the dataset parses with at least 1,000 funds, retrying for about two minutes while Pages
+propagates.
+
+[`dependabot.yml`](.github/dependabot.yml) opens weekly update pull requests: npm minor and patch
+updates in one, GitHub Actions in another, npm majors individually.
 
 ### No dataset schema version
 

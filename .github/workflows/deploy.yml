@@ -1,19 +1,24 @@
 name: Deploy to GitHub Pages
 
+# verify and build run on every pull request too, so a broken change is caught
+# before it reaches main. Only a push to main or a manual run deploys.
 on:
   push:
     branches:
       - main
+  pull_request:
   workflow_dispatch:
 
+# Read-only by default; the deploy job alone asks for what Pages needs, so a
+# pull request run never holds a write token.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
-concurrency:
-  group: 'pages'
-  cancel-in-progress: false
+env:
+  # Smallest fund count that counts as a real dataset. Passed to verify:dataset
+  # and reused by the post-deploy smoke check, so the two cannot disagree.
+  # Matches DEFAULT_MIN_FUNDS in src/services/datasetGuards.ts.
+  MIN_FUNDS: 1000
 
 jobs:
   # Gate the deploy on the checks actually passing. Previously only `build` ran,
@@ -44,8 +49,12 @@ jobs:
       - name: Test
         run: pnpm test:run
 
-      - name: Verify published dataset is present and parseable
-        run: pnpm verify:dataset
+      # Structure is a hard gate: missing, unparseable, too few funds or too
+      # little coverage fails here. Age only warns, so an old dataset cannot
+      # block a code-only fix; the weekly staleness job in refresh-data.yml is
+      # where an old dataset goes red.
+      - name: Verify published dataset is present and plausible
+        run: pnpm verify:dataset --age-warn-only --min-funds "$MIN_FUNDS"
 
   build:
     needs: verify
@@ -74,16 +83,54 @@ jobs:
         run: cp dist/index.html dist/404.html
 
       - uses: actions/upload-pages-artifact@v5
+        if: github.event_name != 'pull_request'
         with:
           path: ./dist
 
   deploy:
+    if: github.event_name != 'pull_request'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     needs: build
+    permissions:
+      pages: write
+      id-token: write
+    # On the job, not the workflow: a workflow-level group would make pull
+    # request runs queue behind, and displace, a pending deploy.
+    concurrency:
+      group: 'pages'
+      cancel-in-progress: false
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+
+      # deploy-pages succeeding only means the artifact was accepted. This asks
+      # the live site: page and dataset both answer 200, and the dataset parses
+      # and is full-sized. Retries cover Pages propagation.
+      - name: Smoke-check the deployed site
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          base="${PAGE_URL%/}"
+          # The query string is there so a CDN copy of the previous deploy is
+          # less likely to answer.
+          query="?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+          for attempt in 1 2 3 4 5 6; do
+            page=$(curl -sS -o /dev/null -w '%{http_code}' "$base/$query" || true)
+            data=$(curl -sS -o funds.json -w '%{http_code}' "$base/data/funds.json$query" || true)
+            count=$(jq '.funds | length' funds.json 2>/dev/null || echo unparseable)
+            echo "Attempt $attempt: page HTTP $page, data/funds.json HTTP $data, funds: $count"
+
+            if [ "$page" = 200 ] && [ "$data" = 200 ] && [ "$count" -ge "$MIN_FUNDS" ] 2>/dev/null; then
+              echo "✅ $base/ is live with $count funds." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 20
+          done
+
+          echo "::error title=Smoke check failed::$base/ did not serve the page and a dataset of at least $MIN_FUNDS funds (page HTTP $page, data HTTP $data, funds: $count)."
+          exit 1

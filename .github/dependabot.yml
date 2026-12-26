@@ -1,0 +1,27 @@
+version: 2
+
+# Weekly, and grouped so a normal week is at most one pull request per ecosystem.
+# Major npm upgrades stay out of the group and arrive one at a time, since those
+# are the ones that need reading.
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  # Most actions are pinned to a major tag (`@v7`), so nearly every update they
+  # get is a major and a minor/patch group would stay almost empty. One group for
+  # all of them.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - '*'
