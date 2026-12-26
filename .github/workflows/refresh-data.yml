@@ -5,6 +5,10 @@ name: Refresh fund data
 # A pull request, never a push to main: the scrape is of an undocumented API, so
 # a human looks at the diff before it is deployed. If the sync or the checks
 # fail, the job goes red and nothing is committed — the last good dataset stays.
+#
+# The same schedule also checks how old the committed dataset is. That is the one
+# place age is a failure: the deploy only warns, so stale data cannot block a
+# code fix, and this goes red every week until a refresh is merged.
 
 on:
   schedule:
@@ -110,4 +114,35 @@ jobs:
             echo "  Groww is refusing GitHub's datacenter IPs. Run \`pnpm sync:data\` locally and commit the result."
             echo "- **Sync** aborting part-way means too many per-scheme requests failed, or the fund count fell sharply."
             echo "- **Verify** failing means the new dataset lost funds or coverage against the committed one."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Independent of `refresh` on purpose: it judges what is on main today, and
+  # stays red when the refresh above fails or its pull request sits unmerged.
+  staleness:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - run: pnpm install --frozen-lockfile
+
+      # No --age-warn-only here: older than 45 days is a failure.
+      - name: Fail if the committed dataset is stale
+        run: pnpm verify:dataset
+
+      - name: Explain a failure
+        if: failure()
+        run: |
+          {
+            echo "### The published fund data is stale or invalid"
+            echo
+            echo "Merge the open *chore: refresh fund data* pull request, or run \`pnpm sync:data\` locally and commit the result."
           } >> "$GITHUB_STEP_SUMMARY"

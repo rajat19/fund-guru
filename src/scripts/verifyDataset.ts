@@ -9,7 +9,11 @@
  * It also refuses a dataset that is implausibly small (a sample run written over
  * the real file) or that has lost funds or field coverage against a baseline.
  *
- * Usage: pnpm verify:dataset [--max-age-days 45] [--min-funds 1000] [--baseline <dir>]
+ * Usage: pnpm verify:dataset [--max-age-days 45] [--age-warn-only] [--min-funds 1000] [--baseline <dir>]
+ *
+ * --age-warn-only reports a stale dataset as a warning instead of failing. The
+ * deploy passes it so old data cannot block a code-only fix; the scheduled
+ * staleness check does not, so the age limit is still enforced somewhere.
  *
  * --baseline points at a directory holding a previous `data/funds.json` (and
  * `data/holdings.json`); the refresh workflow passes a copy of the committed files.
@@ -116,6 +120,7 @@ async function main() {
     maxAgeIndex !== -1 && args[maxAgeIndex + 1]
       ? Number(args[maxAgeIndex + 1])
       : DEFAULT_MAX_AGE_DAYS;
+  const ageWarnOnly = args.includes('--age-warn-only');
   const minFunds = Number(flagValue(args, '--min-funds') ?? DEFAULT_MIN_FUNDS);
   const baselineDir = flagValue(args, '--baseline');
 
@@ -160,9 +165,10 @@ async function main() {
 
   const ageDays = (Date.now() - generatedAt.getTime()) / 86_400_000;
   if (ageDays > maxAgeDays) {
-    return fail(
-      `${target} was generated ${ageDays.toFixed(0)} days ago (limit ${maxAgeDays}). Re-run \`pnpm sync:data\`.`,
-    );
+    const stale = `${DATASET_PATH} was generated ${ageDays.toFixed(0)} days ago (limit ${maxAgeDays}). Re-run \`pnpm sync:data\`.`;
+    if (!ageWarnOnly) return fail(stale);
+    // `::warning` is a GitHub Actions annotation; anywhere else it is just a prefixed line.
+    console.log(`::warning title=Stale dataset::${stale}`);
   }
 
   // A fund with no scheme name or id is unusable downstream, and indicates the
