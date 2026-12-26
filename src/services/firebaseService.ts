@@ -267,14 +267,15 @@ export const getAllFunds = async (): Promise<MutualFund[]> => {
 
     console.log(`✅ Retrieved ${funds.length} funds from Firestore (${funds.length} reads billed)`);
 
-    if (funds.length > 0) {
-      await setLocalCache(FUNDS_CACHE_KEY, funds);
-    }
+    // An unreachable Firestore resolves with an empty snapshot instead of
+    // rejecting. Returning that would render every page as "no funds match".
+    if (funds.length === 0) throw new Error('Firestore returned no funds');
 
+    await setLocalCache(FUNDS_CACHE_KEY, funds);
     return funds;
   } catch (error) {
     console.error('❌ Error fetching funds from Firebase:', error);
-    throw error;
+    throw new Error('Fund data could not be loaded. Check your connection, then reload.');
   }
 };
 
@@ -299,25 +300,6 @@ export const getFundsByCategory = async (category: string, limitCount: number = 
     return funds;
   } catch (error) {
     console.error(`❌ Error fetching ${category} funds:`, error);
-    throw error;
-  }
-};
-
-/**
- * Get single fund by ID
- */
-export const getFundById = async (id: string): Promise<MutualFund | null> => {
-  try {
-    const docRef = doc(db, FUNDS_COLLECTION, id);
-    const docSnap = await getDoc(docRef);
-
-    if (docSnap.exists()) {
-      return sanitizeFundData(docSnap.data());
-    }
-
-    return null;
-  } catch (error) {
-    console.error('❌ Error fetching fund %s:', id, error);
     throw error;
   }
 };

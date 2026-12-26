@@ -1,4 +1,5 @@
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { PreviewNotice } from '@/components/PreviewNotice';
 import { Button } from '@/components/ui/button';
 import {
   Select,
@@ -81,6 +82,7 @@ export default function Reports() {
 
   return (
     <div className="container mx-auto px-4 py-8">
+      <PreviewNotice />
       {/* Header */}
       <div className="flex justify-between items-center mb-8">
         <div>

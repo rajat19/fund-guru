@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useMutualFunds, useSyncMutualFunds, MutualFundsFilters } from '@/hooks/useMutualFunds';
 import { useAuth } from '@/hooks/useAuth';
 import { useFundScores } from '@/hooks/useFundScores';
@@ -19,7 +19,27 @@ import { Input } from '@/components/ui/input';
 import { Slider } from '@/components/ui/slider';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
+import { formatReturn, getReturnColor } from '@/utils/format';
+import { filtersToSearch } from '@/utils/explorerParams';
 import { TrendingUp, Award, Target, PieChart, RefreshCw, Filter, X } from 'lucide-react';
+
+const CATEGORY_TILES = [
+  { category: 'Equity', dot: 'bg-primary', hover: 'hover:border-primary/50', rank: 'bg-primary/10 text-primary' },
+  { category: 'Debt', dot: 'bg-secondary', hover: 'hover:border-secondary/50', rank: 'bg-secondary/10 text-secondary' },
+  { category: 'Hybrid', dot: 'bg-accent', hover: 'hover:border-accent/50', rank: 'bg-accent/20 text-accent-foreground' },
+] as const;
+
+/** Says why a list is empty and where to look instead, rather than rendering a blank card. */
+function EmptyState({ to, children }: { to: string; children: React.ReactNode }) {
+  return (
+    <div className="rounded-lg bg-muted/30 p-4 text-sm text-muted-foreground">
+      <p>{children}</p>
+      <Link to={to} className="mt-2 inline-block font-medium text-primary hover:underline">
+        Browse them in the Explorer →
+      </Link>
+    </div>
+  );
+}
 
 export function Dashboard() {
   const navigate = useNavigate();
@@ -359,6 +379,13 @@ export function Dashboard() {
           </div>
         </CardHeader>
         <CardContent>
+          {shortlist.length === 0 && (
+            <EmptyState to={`/explorer?riskLevel=${encodeURIComponent(riskTolerance)}&minTrackRecordYears=0`}>
+              No fund rated {riskTolerance}
+              {riskTolerance !== 'Low' && ' or lower'} on the SEBI riskometer has enough data to be
+              ranked. Raise the max risk above, or browse the unranked funds.
+            </EmptyState>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {shortlist.slice(0, 3).map((fund) => (
               <div key={fund.id} className="relative">
@@ -377,110 +404,47 @@ export function Dashboard() {
       {/* Conditional Rendering: Top Funds by Category OR Filtered Results */}
       {activeFiltersCount === 0 ? (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Top Equity Funds */}
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-lg flex items-center gap-2">
-                <div className="w-3 h-3 bg-primary rounded-full"></div>
-                Top Equity Funds
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              {topByCategory.Equity.map((fund, index) => (
-                <div 
-                  key={fund.id} 
-                  className="border border-border rounded-lg p-3 cursor-pointer hover:border-primary/50 hover:shadow-sm transition-all"
-                  onClick={() => navigate(`/fund/${fund.id}`)}
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-8 h-8 bg-primary/10 rounded-full flex items-center justify-center text-sm font-bold text-primary">
-                      {index + 1}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <h4 className="font-semibold text-sm truncate">{fund.schemeName}</h4>
-                      <p className="text-xs text-muted-foreground">{fund.fundHouse}</p>
-                      <div className="flex items-center gap-2 mt-1">
-                        <span className="text-xs text-profit">
-                          +{fund.returns.oneYear?.toFixed(1)}%
-                        </span>
-                        <span className="text-xs text-muted-foreground">Score: {fund.score}</span>
+          {CATEGORY_TILES.map(({ category, dot, hover, rank }) => (
+            <Card key={category}>
+              <CardHeader>
+                <CardTitle className="text-lg flex items-center gap-2">
+                  <div className={`w-3 h-3 rounded-full ${dot}`}></div>
+                  Top {category} Funds
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                {topByCategory[category].map((fund, index) => (
+                  <div
+                    key={fund.id}
+                    className={`border border-border rounded-lg p-3 cursor-pointer hover:shadow-sm transition-all ${hover}`}
+                    onClick={() => navigate(`/fund/${fund.id}`)}
+                  >
+                    <div className="flex items-center gap-3">
+                      <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold ${rank}`}>
+                        {index + 1}
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <h4 className="font-semibold text-sm truncate">{fund.schemeName}</h4>
+                        <p className="text-xs text-muted-foreground">{fund.fundHouse}</p>
+                        <div className="flex items-center gap-2 mt-1">
+                          <span className={`text-xs ${getReturnColor(fund.returns.oneYear)}`}>
+                            {formatReturn(fund.returns.oneYear, 1)}
+                          </span>
+                          <span className="text-xs text-muted-foreground">Score: {fund.score}</span>
+                        </div>
                       </div>
                     </div>
                   </div>
-                </div>
-              ))}
-            </CardContent>
-          </Card>
-
-          {/* Top Debt Funds */}
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-lg flex items-center gap-2">
-                <div className="w-3 h-3 bg-secondary rounded-full"></div>
-                Top Debt Funds
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              {topByCategory.Debt.map((fund, index) => (
-                <div 
-                  key={fund.id} 
-                  className="border border-border rounded-lg p-3 cursor-pointer hover:border-secondary/50 hover:shadow-sm transition-all"
-                  onClick={() => navigate(`/fund/${fund.id}`)}
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-8 h-8 bg-secondary/10 rounded-full flex items-center justify-center text-sm font-bold text-secondary">
-                      {index + 1}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <h4 className="font-semibold text-sm truncate">{fund.schemeName}</h4>
-                      <p className="text-xs text-muted-foreground">{fund.fundHouse}</p>
-                      <div className="flex items-center gap-2 mt-1">
-                        <span className="text-xs text-profit">
-                          +{fund.returns.oneYear?.toFixed(1)}%
-                        </span>
-                        <span className="text-xs text-muted-foreground">Score: {fund.score}</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </CardContent>
-          </Card>
-
-          {/* Top Hybrid Funds */}
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-lg flex items-center gap-2">
-                <div className="w-3 h-3 bg-accent rounded-full"></div>
-                Top Hybrid Funds
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              {topByCategory.Hybrid.map((fund, index) => (
-                <div 
-                  key={fund.id} 
-                  className="border border-border rounded-lg p-3 cursor-pointer hover:border-accent/50 hover:shadow-sm transition-all"
-                  onClick={() => navigate(`/fund/${fund.id}`)}
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-8 h-8 bg-accent/20 rounded-full flex items-center justify-center text-sm font-bold text-accent-foreground">
-                      {index + 1}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <h4 className="font-semibold text-sm truncate">{fund.schemeName}</h4>
-                      <p className="text-xs text-muted-foreground">{fund.fundHouse}</p>
-                      <div className="flex items-center gap-2 mt-1">
-                        <span className="text-xs text-profit">
-                          +{fund.returns.oneYear?.toFixed(1)}%
-                        </span>
-                        <span className="text-xs text-muted-foreground">Score: {fund.score}</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </CardContent>
-          </Card>
+                ))}
+                {topByCategory[category].length === 0 && (
+                  <EmptyState to={`/explorer?category=${category}&minTrackRecordYears=0`}>
+                    No {category.toLowerCase()} fund has enough data to be ranked against its peers
+                    (metric coverage, peer-group size and history), so none is listed.
+                  </EmptyState>
+                )}
+              </CardContent>
+            </Card>
+          ))}
         </div>
       ) : (
         <Card className="glass-card border-primary/20 animate-fade-in-up" style={{ animationDelay: '0.2s' }}>
@@ -506,7 +470,7 @@ export function Dashboard() {
               <div className="mt-8 text-center">
                 <Button 
                   variant="outline" 
-                  onClick={() => navigate('/explorer')}
+                  onClick={() => navigate(`/explorer?${filtersToSearch(filters)}`)}
                   className="border-primary/30 hover:bg-primary/5"
                 >
                   View All in Fund Explorer

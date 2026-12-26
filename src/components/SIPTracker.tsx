@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { PreviewNotice } from '@/components/PreviewNotice';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -176,6 +177,7 @@ export function SIPTracker() {
 
   return (
     <div className="space-y-6">
+      <PreviewNotice className="mb-0" />
       {/* Portfolio Overview */}
       <Card>
         <CardHeader>

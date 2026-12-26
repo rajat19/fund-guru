@@ -7,8 +7,38 @@ import {
   scoreFund,
   type ScoreBreakdown,
   type ScoredFund,
+  type ScoringContext,
+  type ScoringWeights,
 } from '@/utils/scoringEngine';
 import { MutualFund } from '@/types/mutualFund';
+
+interface SharedScores {
+  universe: MutualFund[];
+  weights: ScoringWeights;
+  context: ScoringContext;
+  breakdowns: Map<string, ScoreBreakdown>;
+}
+
+let shared: SharedScores | undefined;
+
+/**
+ * One scoring pass per (universe, weights), shared by every hook instance.
+ *
+ * Both inputs come from react-query, so their identities are the same in every
+ * component. Without this, each FundCard on a page rebuilt the peer
+ * distributions and re-scored the whole universe for itself.
+ */
+const scoresFor = (universe: MutualFund[], weights: ScoringWeights): SharedScores => {
+  if (!shared || shared.universe !== universe || shared.weights !== weights) {
+    const context = buildScoringContext(universe, weights);
+    const breakdowns = new Map<string, ScoreBreakdown>();
+    for (const fund of universe) {
+      breakdowns.set(fund.id, scoreFund(fund, context));
+    }
+    shared = { universe, weights, context, breakdowns };
+  }
+  return shared;
+};
 
 /**
  * Scores are percentiles within a peer group, so they only mean anything
@@ -20,15 +50,7 @@ export const useFundScores = () => {
   const { data: universe = [], isLoading: fundsLoading } = useMutualFunds();
   const { weights, isLoading: weightsLoading } = useScoringConfig();
 
-  const context = useMemo(() => buildScoringContext(universe, weights), [universe, weights]);
-
-  const breakdowns = useMemo(() => {
-    const map = new Map<string, ScoreBreakdown>();
-    for (const fund of universe) {
-      map.set(fund.id, scoreFund(fund, context));
-    }
-    return map;
-  }, [universe, context]);
+  const { context, breakdowns } = useMemo(() => scoresFor(universe, weights), [universe, weights]);
 
   const breakdownOf = useCallback(
     (fund: MutualFund): ScoreBreakdown => breakdowns.get(fund.id) ?? scoreFund(fund, context),

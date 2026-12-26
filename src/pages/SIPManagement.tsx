@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { PreviewNotice } from '@/components/PreviewNotice';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -157,6 +158,7 @@ export default function SIPManagement() {
 
   return (
     <div className="container mx-auto px-4 py-8">
+      <PreviewNotice />
       {/* Header */}
       <div className="flex justify-between items-center mb-8">
         <div>

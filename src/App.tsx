@@ -1,27 +1,40 @@
+import { lazy, Suspense } from 'react';
 import { Toaster } from '@/components/ui/toaster';
 import { Toaster as Sonner } from '@/components/ui/sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom';
 import { AuthProvider } from '@/contexts/AuthContext';
 import { ThemeProvider } from '@/contexts/ThemeProvider';
 import { Layout } from '@/components/Layout';
-import { Dashboard } from '@/components/Dashboard';
-import { FundExplorer } from '@/components/FundExplorer';
-import { SIPTracker } from '@/components/SIPTracker';
-import FundDetail from './pages/FundDetail';
-import Builder from './pages/Builder';
-import Evaluate from './pages/Evaluate';
-import Profile from './pages/Profile';
-import SIPManagement from './pages/SIPManagement';
-import Portfolio from './pages/Portfolio';
-import Goals from './pages/Goals';
-import Reports from './pages/Reports';
-import Admin from './pages/Admin';
-import NotFound from './pages/NotFound';
 import { ProtectedRoute } from '@/components/ProtectedRoute';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
+
+// One chunk per route, so the landing page does not pay for charts, the admin
+// sync pipeline, or the spreadsheet importer.
+const Dashboard = lazy(() => import('@/components/Dashboard').then((m) => ({ default: m.Dashboard })));
+const FundExplorer = lazy(() =>
+  import('@/components/FundExplorer').then((m) => ({ default: m.FundExplorer })),
+);
+const SIPTracker = lazy(() =>
+  import('@/components/SIPTracker').then((m) => ({ default: m.SIPTracker })),
+);
+const FundDetail = lazy(() => import('./pages/FundDetail'));
+const Builder = lazy(() => import('./pages/Builder'));
+const Evaluate = lazy(() => import('./pages/Evaluate'));
+const Profile = lazy(() => import('./pages/Profile'));
+const Portfolio = lazy(() => import('./pages/Portfolio'));
+const Goals = lazy(() => import('./pages/Goals'));
+const Reports = lazy(() => import('./pages/Reports'));
+const Admin = lazy(() => import('./pages/Admin'));
+const NotFound = lazy(() => import('./pages/NotFound'));
 
 const queryClient = new QueryClient();
+
+// Keyed by path so that navigating away from a broken page clears the error.
+const RouteErrorBoundary = ({ children }: { children: React.ReactNode }) => (
+  <ErrorBoundary key={useLocation().pathname}>{children}</ErrorBoundary>
+);
 
 const App = () => (
   <QueryClientProvider client={queryClient}>
@@ -30,8 +43,19 @@ const App = () => (
         <TooltipProvider>
         <Toaster />
         <Sonner />
-        <BrowserRouter basename={import.meta.env.BASE_URL}>
+        <BrowserRouter
+          basename={import.meta.env.BASE_URL}
+          future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+        >
           <Layout>
+            <RouteErrorBoundary>
+            <Suspense
+              fallback={
+                <div className="flex h-64 items-center justify-center text-muted-foreground">
+                  Loading…
+                </div>
+              }
+            >
             <Routes>
               <Route path="/" element={<Dashboard />} />
               <Route path="/explorer" element={<FundExplorer />} />
@@ -50,6 +74,8 @@ const App = () => (
               {/* ADD ALL CUSTOM ROUTES ABOVE THE CATCH-ALL "*" ROUTE */}
               <Route path="*" element={<NotFound />} />
             </Routes>
+            </Suspense>
+            </RouteErrorBoundary>
           </Layout>
         </BrowserRouter>
         </TooltipProvider>

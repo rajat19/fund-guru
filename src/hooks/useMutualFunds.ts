@@ -4,7 +4,6 @@ import { FUNDS_CACHE_KEY, clearLocalCache } from '../utils/cache';
 import {
   getAllFunds,
   getFundsByCategory,
-  getFundById,
   getTopPerformingFunds,
   searchFunds,
   shouldRefreshData,
@@ -46,17 +45,32 @@ export interface MutualFundsFilters {
   searchTerm?: string;
 }
 
+/**
+ * The one query behind every fund screen.
+ *
+ * With no universe at all there is nothing a page can usefully render, so the
+ * failure goes to the error boundary in App.tsx rather than being handled (or
+ * forgotten) page by page. A failed background refetch keeps showing the data
+ * already held.
+ */
+const fundsQuery = {
+  queryKey: ['mutual-funds'],
+  queryFn: getAllFunds,
+  staleTime: 5 * 60 * 1000,
+  gcTime: 10 * 60 * 1000,
+  // A static file either loads or it does not: one retry covers a blip without
+  // leaving the visitor on a spinner through three rounds of backoff.
+  retry: 1,
+  throwOnError: (_error: Error, query: { state: { data?: unknown } }) =>
+    query.state.data === undefined,
+};
+
 export function useMutualFunds(filters?: MutualFundsFilters) {
   const queryClient = useQueryClient();
 
   const query = useQuery({
-    queryKey: ['mutual-funds'], // Filters are applied via `select`, so no refetch on change
-    queryFn: async (): Promise<MutualFund[]> => {
-      return await getAllFunds();
-    },
+    ...fundsQuery, // Filters are applied via `select`, so no refetch on change
     select: (funds) => applyFilters(funds, filters),
-    staleTime: 5 * 60 * 1000,
-    gcTime: 10 * 60 * 1000,
   });
 
   // Stale-while-revalidate. The cache TTL is deliberately long (syncs are manual
@@ -89,13 +103,11 @@ export function useFundsByCategory(category: string, limit?: number) {
   });
 }
 
+/** Looked up in the loaded universe, so a fund page needs no Firestore read. */
 export function useFundById(id: string) {
   return useQuery({
-    queryKey: ['mutual-fund', id],
-    queryFn: async (): Promise<MutualFund | null> => {
-      return await getFundById(id);
-    },
-    staleTime: 5 * 60 * 1000,
+    ...fundsQuery,
+    select: (funds): MutualFund | null => funds.find((fund) => fund.id === id) ?? null,
   });
 }
 

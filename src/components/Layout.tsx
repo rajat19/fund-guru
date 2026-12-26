@@ -21,10 +21,10 @@ const getPageTitle = (pathname: string) => {
   if (pathname === '/explorer') return 'Fund Explorer';
   if (pathname === '/builder') return 'Investment Builder';
   if (pathname === '/evaluate') return 'Evaluate Holdings';
-  if (pathname === '/sip') return 'SIP Tracker';
-  if (pathname === '/portfolio') return 'Portfolio';
-  if (pathname === '/goals') return 'Goals';
-  if (pathname === '/reports') return 'Reports';
+  if (pathname === '/sip') return 'SIP Tracker · Preview';
+  if (pathname === '/portfolio') return 'Portfolio · Preview';
+  if (pathname === '/goals') return 'Goals · Preview';
+  if (pathname === '/reports') return 'Reports · Preview';
   if (pathname === '/admin') return 'Admin Panel';
   if (pathname.startsWith('/fund/')) return 'Fund Details';
   if (pathname === '/profile') return 'Profile';
@@ -46,7 +46,7 @@ export function Layout({ children }: LayoutProps) {
       <div className="min-h-screen flex w-full bg-background">
         <AppSidebar />
 
-        <div className="flex-1 flex flex-col min-h-0 pt-24">
+        <div className="flex-1 flex flex-col min-h-0 min-w-0 pt-24">
           {/* Header */}
           <header className="fixed top-4 left-4 right-4 h-16 flex items-center justify-between px-6 rounded-2xl bg-card/60 backdrop-blur-md border border-white/10 shadow-sm z-50">
             <div className="flex items-center gap-4">
