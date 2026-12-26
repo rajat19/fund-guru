@@ -561,6 +561,39 @@ propagates.
 [`dependabot.yml`](.github/dependabot.yml) opens weekly update pull requests: npm minor and patch
 updates in one, GitHub Actions in another, npm majors individually.
 
+### AMFI and NAV enrichment
+
+Two more local commands add what Groww does not have. Each writes its own file keyed by AMFI scheme
+code, so a failed run cannot damage `funds.json`, and each refuses to write if its join or coverage
+falls below a floor.
+
+```bash
+pnpm sync:amfi   # ~57 requests, about a minute  → public/data/amfi.json
+pnpm sync:nav    # ~2,200 requests, about 8 minutes     → public/data/nav-metrics.json, closed-funds.json
+```
+
+| File | Source | Contents |
+| --- | --- | --- |
+| `amfi.json` | AMFI fund performance, NAV report and TER workbook | Benchmark name and 1/3/5/10Y benchmark returns, the fund's own returns to the same date, information ratio, filed expense ratio (direct and regular), ISIN, and the scheme code of an index fund or ETF tracking the same benchmark |
+| `nav-metrics.json` | mfapi.in (AMFI NAV history) | Rolling 1/3/5Y return distributions, max drawdown with dates, weekly volatility and downside deviation, trailing returns, up/down capture against the tracker |
+| `closed-funds.json` | mfapi.in, scheme list from the inception-date snapshot | The same metrics for open-ended direct-growth plans that no longer publish a NAV |
+
+Shapes are in [`src/types/enrichment.ts`](src/types/enrichment.ts). Three things to know before using
+them:
+
+- **The files are not read by the app yet.** They are published data waiting for the scoring and
+  detail views to consume them.
+- **Compare like with like.** `amfi.json` carries the fund's own returns as of its `reportDate`
+  because `funds.json` is synced on a different day; benchmark comparisons must use that pair.
+- **The benchmark for capture is investable, not the index.** NSE and BSE do not serve total-return
+  index history without a browser session, so a tracker's NAV stands in. It already includes the
+  tracker's costs, and hybrid and most debt benchmarks have no tracker at all.
+
+Only derived numbers are published, not NAV series: daily NAV for the universe is about 40 MB, and
+AMFI's terms of use do not permit republishing its data. The AMFI endpoints are undocumented and
+were found by reading its website; columns are resolved by header name and a missing one fails the
+sync.
+
 ### No dataset schema version
 
 There deliberately is not one. The published files carry `generatedAt` and nothing
@@ -670,11 +703,12 @@ Firebase Auth + Firestore · Vitest
 
 - **Undocumented data source.** Groww's public API is not a contract; it can change shape or block
   access without notice. `pnpm verify:dataset` is the tripwire.
-- **Survivorship bias.** Only currently open direct plans are fetched, so historical comparisons
-  systematically exclude funds that closed or merged.
-- **Point-in-time metrics only.** No NAV history is stored, so there are no rolling returns, no
-  drawdown, and no independently computed volatility — everything is a Groww snapshot. This is the
-  biggest gap; AMFI publishes daily NAV history for free.
+- **Survivorship bias.** The fund universe is still only currently open direct plans. `pnpm sync:nav`
+  now publishes NAV metrics for closed plans in `closed-funds.json`, but nothing uses them yet.
+- **NAV-derived metrics are published but not used.** Rolling returns, drawdown, volatility and
+  benchmark returns exist in `nav-metrics.json` and `amfi.json` (see
+  [AMFI and NAV enrichment](#amfi-and-nav-enrichment)); scoring and the UI still run on the Groww
+  snapshot alone.
 - **No fund manager tenure.** A 5Y record under a manager who left last year is noise. `fund_manager`
   is available on the feed but not yet ingested.
 - **AUM is treated as neutral.** A small-cap fund with very large AUM may be unable to execute its
@@ -683,7 +717,7 @@ Firebase Auth + Firestore · Vitest
 ## Roadmap
 
 1. Rewrite the SIP tracker on real persisted data; drop the continue/pause/stop verdicts.
-2. Ingest AMFI NAV history → rolling returns, max drawdown, index comparison net of expense ratio.
+2. Use the ingested NAV metrics and benchmark returns in scoring and on the fund detail page.
 3. Portfolio overlap between any two funds.
 4. Real persistence for goals. Holdings are done — see [Evaluate Holdings](#evaluate-holdings).
 5. Per-PAN long-term exemption headroom tracking across multiple accounts. Evaluate Holdings takes the
