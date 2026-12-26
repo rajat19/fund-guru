@@ -22,7 +22,7 @@ returns, cost, and risk-adjusted metrics, and shows what tax treatment does to t
 | **Investment Builder** | ✅ Working | Rules + amount + risk + asset split → per-fund allocation, overlap-aware. Lumpsum or monthly SIP. See [below](#investment-builder). |
 | **Evaluate Holdings** | ✅ Working | Upload holdings and/or SIP files — several at once, CSV or .xlsx — → ranking, keep/switch/trim verdicts costed against exit load and capital gains tax, overlap, stock look-through. Works signed out; saves to Firestore only on an explicit Save. See [below](#evaluate-holdings). |
 | **Dashboard** | ✅ Working | Universe stats, top 3 per category, shortlist filtered by riskometer band. |
-| **Data sync** | ✅ Working | Local CLI only — see [Data pipeline](#data-pipeline). |
+| **Data sync** | ✅ Working | Weekly GitHub Action that opens a refresh PR, or the local CLI — see [Data pipeline](#data-pipeline). |
 | **Auth** | ✅ Working | Google sign-in; admin gated by Firestore rules. |
 | **SIP Tracker** | ⚠️ Prototype | UI works but runs on hardcoded sample SIPs and nothing persists. Its continue/pause/stop rules are not trustworthy and are pending a rewrite. |
 | **Portfolio / Reports / Goals** | ⚠️ Mock | Static sample data, no persistence. Design mocks, not features. |
@@ -481,9 +481,9 @@ invites false positives across the 249 strings that already work.
 ## Data pipeline
 
 ```
-Groww public API ──(local CLI only)──▶ public/data/funds.json    ──▶ app
-                                   ├─▶ public/data/holdings.json ──▶ builder (lazy)
-                                   └─▶ Firestore (fallback + user data)
+Groww public API ──(sync: weekly Action or local CLI)──▶ public/data/funds.json    ──▶ app
+                                                     ├─▶ public/data/holdings.json ──▶ builder (lazy)
+                                                     └─▶ Firestore (opt-in fallback + user data)
 ```
 
 The app reads a **committed static JSON file**, not Firestore. Serving ~3,000 funds as Firestore
@@ -496,10 +496,22 @@ dataset → Firestore.
 
 ### Refreshing the data
 
-Sync runs **only on your machine**. It cannot run in the browser in production (Groww's API sends no
-CORS headers) and it is deliberately not in CI (no credentials there).
+The sync cannot run in the browser in production (Groww's API sends no CORS headers), so it runs in
+one of two places. Neither needs credentials: Firestore writes are opt-in.
 
-It writes two files and, by default, **does not touch Firestore**:
+**Automatically, every week.** [`refresh-data.yml`](.github/workflows/refresh-data.yml) runs on
+Saturdays and on demand (Actions → *Refresh fund data* → *Run workflow*). It syncs, verifies the
+result against the committed dataset, and opens a pull request with the new `public/data/*.json`. It
+never pushes to `main`: this is a scrape of an undocumented API, so a person reads the summary in the
+PR before it is deployed. Merging the PR triggers the deploy. An unmerged refresh is replaced in the
+same PR by the next run.
+
+It needs one repository setting: *Settings → Actions → General → Allow GitHub Actions to create and
+approve pull requests*. If Groww refuses GitHub's datacenter IPs the job fails on its first request,
+goes red, and commits nothing — refresh locally instead. GitHub also pauses scheduled workflows in a
+repository with no activity for 60 days.
+
+**Locally.** A full sync takes 15-20 minutes and writes both files:
 
 ```bash
 pnpm sync:data
@@ -508,12 +520,29 @@ pnpm sync:data
 Then commit and push — pushing to `main` triggers the deploy:
 
 ```bash
-git add public/data/funds.json && git commit -m "chore: refresh fund data" && git push
+git add public/data/funds.json public/data/holdings.json && git commit -m "chore: refresh fund data" && git push
 ```
 
-`pnpm verify:dataset` runs in CI and fails the build if the file is missing, malformed,
-or older than 45 days — so a silent fallback to Firestore becomes a red build
-instead of a surprise bill.
+#### What stops a bad scrape being published
+
+| Guard | Default | Where |
+| --- | --- | --- |
+| Every Groww request retries 5xx, 429 and network errors with backoff (1s, 2s, 4s). Other 4xx fail at once. A 308 from the scheme search is Groww's "this fund was renamed" answer and is still read as a redirect. | 3 retries | [`groww/request.ts`](src/services/groww/request.ts) |
+| A scheme-list page that still fails aborts the sync, rather than silently dropping 20 funds. | — | [`groww/derivedSchemes.ts`](src/services/groww/derivedSchemes.ts) |
+| The sync aborts, writing nothing, once too many per-scheme requests have failed on either endpoint. Checked after every batch, so a blocked run stops in about a minute instead of retrying for twenty. | `--max-failure-rate 0.05` | [`groww/request.ts`](src/services/groww/request.ts) |
+| The sync refuses to overwrite `funds.json` when the fund count has fallen sharply against the file already there, or is zero. | `--max-count-drop 0.1` | [`dataExporter.ts`](src/services/dataExporter.ts) |
+| A partial run (`--limit`, `--max-schemes`) writes to the gitignored `__generated__/data/`, never `public/data/`. | — | [`syncOrchestrator.ts`](src/services/syncOrchestrator.ts) |
+
+A healthy run loses about 1% of per-scheme requests, which is why 5% is the line. If a drop is real —
+Groww delisted a block of schemes — re-run with a higher limit, for example
+`pnpm sync:data --max-count-drop 0.3`.
+
+`pnpm verify:dataset` runs in CI and fails the build if the file is missing, malformed, older than
+45 days, holds fewer than 1,000 funds (`--min-funds`), or has a 1Y return for fewer than 75% of
+them — so a sample written over the real file, or a silent fallback to Firestore, becomes a red build
+instead of a surprise. Given `--baseline <dir>` it also compares against a previous dataset and fails
+on a fund-count drop over 10% or a coverage drop (1Y returns, holdings) over 10 points; the refresh
+workflow passes the committed files as that baseline.
 
 ### No dataset schema version
 
@@ -552,7 +581,8 @@ pnpm sync:data:firebase
 Worth running if you want the fallback warm before a risky deploy, or if something other than this app
 ever needs to read the data server-side. Otherwise skip it.
 
-Other sync modes:
+Other sync modes. The sample fetches about 100 schemes to exercise the pipeline; like any partial
+run it writes to `__generated__/data/` and leaves the published dataset alone:
 
 ```bash
 pnpm sync:data:sample
@@ -572,6 +602,8 @@ Running `pnpm sync:data` with no arguments also offers a second option: upload t
 - **Reading fund data from Firestore** requires sign-in. Anonymous visitors get the static dataset
   instead. A world-readable collection let anyone enumerate every document and drain the read quota.
 - **Deploying** needs push access to `main`. The deploy workflow holds no Firebase credentials.
+- **Refreshing the dataset** in CI goes through a pull request. The refresh workflow pushes only to
+  its own `data/refresh` branch and holds no credentials beyond its `GITHUB_TOKEN`.
 - **Per-user data** (`users/{uid}/**`) is owner-only, with no admin read.
 
 ## Running it yourself
@@ -605,11 +637,12 @@ pnpm check
 
 Runs typecheck, lint, and tests. `pnpm test` for watch mode. Tests cover the scoring engine, tax
 classification, exit load parsing, the investment builder, holdings evaluation, CSV and .xlsx reading,
-statement parsing, multi-file merging, scheme-name matching, formatters, the cache TTL, and the
-Groww→model mapping. The .xlsx reader is tested against a real deflated workbook fixture rather than a
+statement parsing, multi-file merging, scheme-name matching, formatters, the cache TTL, the
+Groww→model mapping, and the sync's guards (request retry, failure budget, fund-count and coverage
+checks, and where a partial run may write). The .xlsx reader is tested against a real deflated workbook fixture rather than a
 mock, since the things that break such a reader — date-styled serials, sparse rows, rich-text shared
-strings — only exist in a genuine file. UI components and the sync pipeline are not unit-tested — they
-need integration coverage.
+strings — only exist in a genuine file. UI components and the sync's end-to-end path against Groww
+are not unit-tested — they need integration coverage.
 
 ## Tech stack
 

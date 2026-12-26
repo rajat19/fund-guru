@@ -1,6 +1,10 @@
 import { GrowwSearchResponse } from '@/types/api';
-import { DEFAULT_HEADERS, MF_SEARCH_API } from '@/services/groww/constant';
-import { delay } from '@/services/groww/constant';
+import { delay, MF_SEARCH_API } from '@/services/groww/constant';
+import {
+  assertFailureBudget,
+  DEFAULT_MAX_FAILURE_RATE,
+  growwFetchJson,
+} from '@/services/groww/request';
 
 /** A fund whose search_id redirected to a different scheme during the fetch. */
 export interface RedirectedFund {
@@ -19,20 +23,15 @@ export interface SearchDataResult {
   redirects: RedirectedFund[];
 }
 
-export const getSchemeSearchData = async (searchId: string): Promise<GrowwSearchResponse> => {
-  const url = MF_SEARCH_API.replace('{search_id}', searchId);
-
-  const response = await fetch(url, {
-    headers: DEFAULT_HEADERS,
+/**
+ * A renamed or merged fund comes back as a 308 whose body carries the new
+ * `search_id` and nulls elsewhere. That is an answer, read below as a redirect —
+ * unlike a 5xx, which used to be parsed the same way and misreported as one.
+ */
+export const getSchemeSearchData = (searchId: string): Promise<GrowwSearchResponse> =>
+  growwFetchJson<GrowwSearchResponse>(MF_SEARCH_API.replace('{search_id}', searchId), {
+    redirectIsData: true,
   });
-
-  if (response.status >= 400 && response.status < 500) {
-    console.error(`❌ Failed to fetch search data for ${searchId}: url: ${url}`);
-    throw new Error(`Failed to fetch search data for ${searchId}: ${response.statusText}`);
-  }
-
-  return response.json();
-};
 
 export const batchProcessSearchData = async (
   searchIds: string[],
@@ -42,6 +41,7 @@ export const batchProcessSearchData = async (
   signal?: AbortSignal,
   /** Map of search_id → scheme_name from the original listing, so we can name redirected funds. */
   schemeNamesBySearchId?: Map<string, string>,
+  maxFailureRate: number = DEFAULT_MAX_FAILURE_RATE,
 ): Promise<SearchDataResult> => {
   if (searchIds.length === 0) {
     return { data: {}, redirects: [] };
@@ -51,6 +51,7 @@ export const batchProcessSearchData = async (
 
   const results: Record<string, GrowwSearchResponse> = {};
   const redirects: RedirectedFund[] = [];
+  let failed = 0;
   const totalBatches = Math.ceil(searchIds.length / batchSize);
 
   for (let i = 0; i < searchIds.length; i += batchSize) {
@@ -86,6 +87,7 @@ export const batchProcessSearchData = async (
         return { originalId: searchId, data: result };
       } catch (error) {
         console.error(`❌ Error fetching search data for ${searchId}:`, error);
+        failed++;
         return null;
       }
     });
@@ -96,6 +98,8 @@ export const batchProcessSearchData = async (
         results[item.originalId] = item.data;
       }
     });
+    // Redirects are a real answer from Groww, not a failure, so they are not counted.
+    assertFailureBudget('Search data', failed, searchIds.length, maxFailureRate);
 
     // Add delay between batches
     if (i + batchSize < searchIds.length) {
@@ -103,7 +107,7 @@ export const batchProcessSearchData = async (
     }
   }
 
-  console.log(`✅ Successfully processed ${Object.keys(results).length} search data`);
+  console.log(`✅ Successfully processed ${Object.keys(results).length} search data (${failed} failed)`);
   if (redirects.length > 0) {
     console.log(`🔀 Detected ${redirects.length} redirected/replaced fund(s)`);
   }

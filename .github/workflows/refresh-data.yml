@@ -1,0 +1,113 @@
+name: Refresh fund data
+
+# Re-syncs the published dataset from Groww and proposes it as a pull request.
+#
+# A pull request, never a push to main: the scrape is of an undocumented API, so
+# a human looks at the diff before it is deployed. If the sync or the checks
+# fail, the job goes red and nothing is committed — the last good dataset stays.
+
+on:
+  schedule:
+    # Saturdays 02:30 UTC (08:00 IST): after the week's last NAVs are published.
+    - cron: '30 2 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: refresh-data
+  cancel-in-progress: false
+
+env:
+  BRANCH: data/refresh
+
+# Naming the shell turns on `pipefail`. Without it the verify step, which pipes
+# into `tee`, would report success even when verification failed.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    # A full sync takes 15-20 minutes; the failure budget aborts a bad one early.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Keep the committed dataset as the comparison baseline
+        run: |
+          mkdir -p "$RUNNER_TEMP/baseline"
+          cp -R public/data "$RUNNER_TEMP/baseline/data"
+
+      # --skip-firebase is the default behaviour; passing it keeps the script out
+      # of its interactive menu, which only appears when there are no arguments.
+      # No credentials are needed: Firestore writes are opt-in.
+      - name: Sync from Groww
+        run: pnpm sync:data --skip-firebase
+
+      - name: Verify the new dataset against the committed one
+        run: |
+          pnpm verify:dataset --baseline "$RUNNER_TEMP/baseline" | tee "$RUNNER_TEMP/verify.txt"
+
+      - name: Open or update the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- public/data; then
+            echo "Dataset unchanged; nothing to propose." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add public/data/funds.json public/data/holdings.json
+          git commit -m "chore: refresh fund data"
+          # One long-lived bot branch, rebuilt from main each run, so an unmerged
+          # refresh is replaced in its pull request rather than piling up.
+          git push --force origin "$BRANCH"
+
+          {
+            echo "Automated weekly refresh of \`public/data/*.json\` from Groww."
+            echo
+            echo "The sync's failure-rate and fund-count guards passed, and so did \`pnpm verify:dataset\`:"
+            echo
+            echo '```'
+            grep -v '^>' "$RUNNER_TEMP/verify.txt" || true
+            echo '```'
+            echo
+            echo "Merging deploys it. Close this PR to keep the current dataset."
+          } > "$RUNNER_TEMP/body.md"
+
+          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" = "0" ]; then
+            gh pr create --base main --head "$BRANCH" \
+              --title "chore: refresh fund data" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr edit "$BRANCH" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+      - name: Explain a failure
+        if: failure()
+        run: |
+          {
+            echo "### Fund data refresh failed — nothing was committed"
+            echo
+            echo "The published dataset is unchanged. Check the failing step's log:"
+            echo
+            echo "- **Sync from Groww** failing on the first request (HTTP 403, or a network error) usually means"
+            echo "  Groww is refusing GitHub's datacenter IPs. Run \`pnpm sync:data\` locally and commit the result."
+            echo "- **Sync** aborting part-way means too many per-scheme requests failed, or the fund count fell sharply."
+            echo "- **Verify** failing means the new dataset lost funds or coverage against the committed one."
+          } >> "$GITHUB_STEP_SUMMARY"
