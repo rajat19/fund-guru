@@ -1,6 +1,6 @@
 import { GrowwScheme, GrowwSchemeResponse } from '@/types/api';
-import { DERIVED_SCHEME_URL, DEFAULT_HEADERS } from '@/services/groww/constant';
-import { delay } from '@/services/groww/constant';
+import { DERIVED_SCHEME_URL, delay } from '@/services/groww/constant';
+import { growwFetchJson } from '@/services/groww/request';
 
 export const getDerivedScheme = async (page: number = 0): Promise<GrowwSchemeResponse> => {
   const params = new URLSearchParams({
@@ -11,15 +11,7 @@ export const getDerivedScheme = async (page: number = 0): Promise<GrowwSchemeRes
     size: '20',
   });
 
-  const response = await fetch(`${DERIVED_SCHEME_URL}?${params}`, {
-    headers: DEFAULT_HEADERS,
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to fetch derived schemes: ${response.statusText}`);
-  }
-
-  return response.json();
+  return growwFetchJson<GrowwSchemeResponse>(`${DERIVED_SCHEME_URL}?${params}`);
 };
 
 export const getAllDerivedSchemes = async (
@@ -48,23 +40,19 @@ export const getAllDerivedSchemes = async (
       throw new Error('Sync cancelled by user');
     }
 
-    try {
-      const msg = `Fetching derived page ${page + 1}/${totalPages}`;
-      console.log(`📄 ${msg}...`);
-      if (onProgress) onProgress(msg);
+    const msg = `Fetching derived page ${page + 1}/${totalPages}`;
+    console.log(`📄 ${msg}...`);
+    if (onProgress) onProgress(msg);
 
-      const schemes = await getDerivedScheme(page);
-      if (schemes.content) {
-        allFunds.push(...schemes.content);
-      }
-
-      // Add delay to avoid rate limiting
-      await delay(1000);
-    } catch (error) {
-      if (error instanceof Error && error.message === 'Sync cancelled by user') throw error;
-      console.error(`❌ Error fetching derived page ${page}:`, error);
-      // Continue with next page instead of failing completely
+    // No catch: a page that still fails after retries is twenty funds missing
+    // from the universe, so it fails the sync rather than being skipped.
+    const schemes = await getDerivedScheme(page);
+    if (schemes.content) {
+      allFunds.push(...schemes.content);
     }
+
+    // Add delay to avoid rate limiting
+    await delay(1000);
   }
 
   console.log(`✅ Successfully fetched ${allFunds.length} derived schemes`);

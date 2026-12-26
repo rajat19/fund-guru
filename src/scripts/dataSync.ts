@@ -5,9 +5,12 @@
  * It can be run manually or as part of a scheduled job for daily updates.
  *
  * Usage:
- * - pnpm run sync:data - Full sync of all mutual funds
- * - pnpm run sync:data -- --incremental - Only sync funds that need updates
- * - pnpm run sync:data -- --limit 100 - Limit sync to first 100 funds
+ * - pnpm sync:data - Full sync of all mutual funds, written to public/data/
+ * - pnpm sync:data --incremental - Only sync funds that need updates
+ * - pnpm sync:data --limit 100 - First 100 funds only, written to __generated__/data/
+ * - pnpm sync:data --max-schemes 100 - Same, capping what is fetched
+ * - pnpm sync:data --max-failure-rate 0.05 - Abort when more than 5% of per-scheme requests fail
+ * - pnpm sync:data --max-count-drop 0.1 - Refuse to write when over 10% of funds have gone
  */
 
 import readline from 'readline';
@@ -26,7 +29,20 @@ interface SyncOptions {
   verify?: boolean;
   verifyId?: string;
   maxSchemesToFetch?: number;
+  maxFailureRate?: number;
+  maxCountDrop?: number;
 }
+
+/** Value of `--name <number>`, undefined when absent. A value that is not a number is an error. */
+const numberFlag = (args: string[], name: string): number | undefined => {
+  const index = args.indexOf(name);
+  if (index === -1) return undefined;
+  const value = Number(args[index + 1]);
+  if (args[index + 1] === undefined || Number.isNaN(value)) {
+    throw new Error(`${name} needs a number, got "${args[index + 1] ?? ''}"`);
+  }
+  return value;
+};
 
 const synchronizeData = async (options: SyncOptions = {}): Promise<void> => {
   console.log('🚀 Starting mutual fund data synchronization...');
@@ -41,6 +57,8 @@ const synchronizeData = async (options: SyncOptions = {}): Promise<void> => {
       exportJson: options.exportJson,
       skipFirebase: options.skipFirebase,
       maxSchemesToFetch: options.maxSchemesToFetch,
+      maxFailureRate: options.maxFailureRate,
+      maxCountDrop: options.maxCountDrop,
     });
 
   } catch (error) {
@@ -84,19 +102,11 @@ async function main() {
     exportCsv: args.includes('--csv'),
     exportJson: args.includes('--json'),
     skipFirebase: !args.includes('--firebase'),
+    limit: numberFlag(args, '--limit'),
+    maxSchemesToFetch: numberFlag(args, '--max-schemes'),
+    maxFailureRate: numberFlag(args, '--max-failure-rate'),
+    maxCountDrop: numberFlag(args, '--max-count-drop'),
   };
-
-  // Parse limit argument
-  const limitIndex = args.indexOf('--limit');
-  if (limitIndex !== -1 && args[limitIndex + 1]) {
-    options.limit = parseInt(args[limitIndex + 1], 10);
-  }
-
-  // Parse maxSchemesToFetch argument
-  const maxSchemesIndex = args.indexOf('--max-schemes');
-  if (maxSchemesIndex !== -1 && args[maxSchemesIndex + 1]) {
-    options.maxSchemesToFetch = parseInt(args[maxSchemesIndex + 1], 10);
-  }
 
   // If arguments provided, run normally
   if (args.length > 0) {

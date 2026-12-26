@@ -8,7 +8,14 @@ import { getAllSchemes } from '@/services/groww';
 import { fetchEnhancedData } from '@/services/dataFetcher';
 import { processSchemes } from '@/services/batchProcessor';
 import { collectHoldings } from '@/services/dataProcessor';
-import { exportToCSV, exportToJSON, updateLocalCache, writeHoldings } from '@/services/dataExporter';
+import {
+  exportToCSV,
+  exportToJSON,
+  GENERATED_DIR,
+  updateLocalCache,
+  writeHoldings,
+} from '@/services/dataExporter';
+import { DEFAULT_MAX_COUNT_DROP } from '@/services/datasetGuards';
 import { saveFundsInBatches } from '@/services/firebaseService';
 import { applyInceptionDates, fetchInceptionDates } from '@/services/inceptionDates';
 import { createProgressCallback } from '@/utils/progressTracker';
@@ -36,6 +43,10 @@ export interface SyncOptions {
   exportJson?: boolean;
   skipFirebase?: boolean;
   maxSchemesToFetch?: number;
+  /** Share (0-1) of per-scheme requests allowed to fail before the sync aborts. Default 0.05. */
+  maxFailureRate?: number;
+  /** Largest share (0-1) of funds a full sync may lose against the existing file. Default 0.1. */
+  maxCountDrop?: number;
   onProgress?: SyncProgressCallback;
   signal?: AbortSignal;
 }
@@ -86,8 +97,18 @@ export const executeSync = async (options: SyncOptions = {}): Promise<SyncResult
     // Step 3: Export data & Update Local Cache
     if (options.signal?.aborted) throw new Error('Sync cancelled by user');
     reportProgress({ step: 'exporting', stepLabel: 'Updating local cache...', processed: 0, total: processedFunds.length, errors });
-    await updateLocalCache(processedFunds);
-    await writeHoldings(holdings);
+    if (isPartialSync(options)) {
+      // A partial run (--limit / --max-schemes) is a sample, not a dataset.
+      // Writing it over public/data/ would publish ~100 funds in place of the
+      // whole universe.
+      await updateLocalCache(processedFunds, { outDir: GENERATED_DIR });
+      await writeHoldings(holdings, GENERATED_DIR);
+    } else {
+      await updateLocalCache(processedFunds, {
+        maxCountDrop: options.maxCountDrop ?? DEFAULT_MAX_COUNT_DROP,
+      });
+      await writeHoldings(holdings);
+    }
     const exportedFiles = await exportData(processedFunds, options);
     
     // Step 4: Save to Firebase
@@ -124,6 +145,10 @@ export const executeSync = async (options: SyncOptions = {}): Promise<SyncResult
     throw error;
   }
 };
+
+/** A run capped by --limit or --max-schemes covers only part of the universe. */
+const isPartialSync = (options: SyncOptions): boolean =>
+  Boolean(options.limit || options.maxSchemesToFetch);
 
 /**
  * Fetch schemes from Groww API
@@ -179,6 +204,7 @@ const processSchemesWithData = async (
       searchBatchSize: 10,
       statsDelay: 500,
       searchDelay: 500,
+      maxFailureRate: options.maxFailureRate,
     },
     options.signal,
     (msg) => {
@@ -267,7 +293,7 @@ const saveToFirebase = async (
     // Phrased as a normal outcome, not a failure: this is the default path now,
     // and the published static files are what the app actually reads.
     console.log(
-      '\n⏭️  Firestore not written (default). The app serves the static files just written.' +
+      '\n⏭️  Firestore not written (default). The app serves the static files in public/data/.' +
         '\n    Pass --firebase, or run `pnpm sync:data:firebase`, to refresh the Firestore fallback.',
     );
     return 0;
@@ -277,7 +303,7 @@ const saveToFirebase = async (
   if (options.signal?.aborted) throw new Error('Sync cancelled by user');
   const progressCallback = createProgressCallback('Firebase', 100);
   
-  const isFullSync = !options.incremental && !options.limit && !options.maxSchemesToFetch;
+  const isFullSync = !options.incremental && !isPartialSync(options);
 
   await saveFundsInBatches(
     funds, 

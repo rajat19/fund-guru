@@ -6,13 +6,26 @@
  * Firestore and starts burning read quota. This makes that a build failure
  * instead of a surprise on the billing page.
  *
- * Usage: pnpm verify:dataset [--max-age-days 30]
+ * It also refuses a dataset that is implausibly small (a sample run written over
+ * the real file) or that has lost funds or field coverage against a baseline.
+ *
+ * Usage: pnpm verify:dataset [--max-age-days 45] [--min-funds 1000] [--baseline <dir>]
+ *
+ * --baseline points at a directory holding a previous `data/funds.json` (and
+ * `data/holdings.json`); the refresh workflow passes a copy of the committed files.
  */
 
 import fs from 'fs/promises';
 import path from 'path';
 import { DATASET_PATH, isFundDataset } from '@/types/dataset';
 import { HOLDINGS_PATH, isHoldingsDataset } from '@/types/holdings';
+import {
+  baselineProblems,
+  datasetStats,
+  DEFAULT_MIN_FUNDS,
+  floorProblems,
+  type DatasetStats,
+} from '@/services/datasetGuards';
 
 const DEFAULT_MAX_AGE_DAYS = 45;
 
@@ -21,12 +34,41 @@ const fail = (message: string): never => {
   process.exit(1);
 };
 
+const flagValue = (args: string[], name: string): string | undefined => {
+  const index = args.indexOf(name);
+  return index !== -1 ? args[index + 1] : undefined;
+};
+
+/** Stats of a previous dataset to compare against. An unreadable baseline is an error, not a skip. */
+async function readBaselineStats(root: string): Promise<DatasetStats> {
+  const funds: unknown = JSON.parse(await fs.readFile(path.join(root, DATASET_PATH), 'utf-8'));
+  if (!isFundDataset(funds)) {
+    throw new Error(`${path.join(root, DATASET_PATH)} is not a dataset envelope.`);
+  }
+
+  // The baseline may predate holdings.json; that just means nothing to drop from.
+  let holdingsCount = 0;
+  try {
+    const holdings: unknown = JSON.parse(
+      await fs.readFile(path.join(root, HOLDINGS_PATH), 'utf-8'),
+    );
+    if (isHoldingsDataset(holdings)) holdingsCount = Object.keys(holdings.funds).length;
+  } catch {
+    // no baseline holdings
+  }
+
+  return datasetStats(funds.funds, holdingsCount);
+}
+
 /**
  * Holdings power overlap analysis in the builder. Their absence is a warning, not
  * a failure: the builder still works, it just cannot tell whether two funds hold
  * the same things.
+ *
+ * Returns how many funds have holdings, so the caller can compare coverage
+ * against a baseline.
  */
-async function verifyHoldings(fundCount: number): Promise<void> {
+async function verifyHoldings(fundCount: number): Promise<number> {
   const target = path.resolve(process.cwd(), 'public', HOLDINGS_PATH);
 
   let raw: string;
@@ -36,7 +78,7 @@ async function verifyHoldings(fundCount: number): Promise<void> {
     console.warn(
       `⚠️ ${HOLDINGS_PATH} is missing — overlap analysis will be unavailable. Re-run \`pnpm sync:data\`.`,
     );
-    return;
+    return 0;
   }
 
   let parsed: unknown;
@@ -63,6 +105,8 @@ async function verifyHoldings(fundCount: number): Promise<void> {
   if (covered < 50) {
     console.warn(`⚠️ Only ${covered.toFixed(0)}% of funds have holdings — overlap checks will be partial.`);
   }
+
+  return entries.length;
 }
 
 async function main() {
@@ -72,6 +116,8 @@ async function main() {
     maxAgeIndex !== -1 && args[maxAgeIndex + 1]
       ? Number(args[maxAgeIndex + 1])
       : DEFAULT_MAX_AGE_DAYS;
+  const minFunds = Number(flagValue(args, '--min-funds') ?? DEFAULT_MIN_FUNDS);
+  const baselineDir = flagValue(args, '--baseline');
 
   const target = path.resolve(process.cwd(), 'public', DATASET_PATH);
 
@@ -126,9 +172,6 @@ async function main() {
     return fail(`${malformed.length} funds are missing an id or schemeName.`);
   }
 
-  const withOneYear = parsed.funds.filter((fund) => fund.returns?.oneYear != null).length;
-  const coverage = (withOneYear / parsed.funds.length) * 100;
-
   // Fields the investment builder depends on. Absent means the file predates
   // them and needs a re-sync — a warning rather than a failure, since the
   // builder degrades to sub-category diversification without them.
@@ -155,18 +198,33 @@ async function main() {
     );
   }
 
-  await verifyHoldings(parsed.funds.length);
+  const holdingsCount = await verifyHoldings(parsed.funds.length);
+  const stats = datasetStats(parsed.funds, holdingsCount);
+
+  // Plausibility. The checks above pass on a 99-fund sample written over the real
+  // file — it is non-empty, parseable and recent — so size and coverage are
+  // checked on their own, and against the previous dataset when one is given.
+  const problems = floorProblems(stats, minFunds);
+
+  if (baselineDir) {
+    const baseline = await readBaselineStats(baselineDir);
+    console.log(
+      `📊 Against baseline: funds ${baseline.funds} → ${stats.funds}, ` +
+        `1Y return coverage ${baseline.oneYearCoverage.toFixed(1)}% → ${stats.oneYearCoverage.toFixed(1)}%, ` +
+        `holdings coverage ${baseline.holdingsCoverage.toFixed(1)}% → ${stats.holdingsCoverage.toFixed(1)}%`,
+    );
+    problems.push(...baselineProblems(baseline, stats));
+  }
+
+  if (problems.length > 0) {
+    return fail(`${target} failed plausibility checks:\n   - ${problems.join('\n   - ')}`);
+  }
 
   const sizeMb = Buffer.byteLength(raw) / 1024 / 1024;
   console.log(
     `✅ ${DATASET_PATH}: ${parsed.funds.length} funds, ${sizeMb.toFixed(2)} MB, ` +
-      `generated ${ageDays.toFixed(1)} days ago, 1Y return coverage ${coverage.toFixed(1)}%`,
+      `generated ${ageDays.toFixed(1)} days ago, 1Y return coverage ${stats.oneYearCoverage.toFixed(1)}%`,
   );
-
-  // Not fatal — a young universe legitimately lacks history — but worth seeing.
-  if (coverage < 50) {
-    console.warn(`⚠️ Only ${coverage.toFixed(1)}% of funds have a 1Y return. Sync may be partial.`);
-  }
 }
 
 main().catch((error) => {

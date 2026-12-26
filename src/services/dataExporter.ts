@@ -5,9 +5,11 @@
  */
 
 import { exportToCSV as generateCSV } from '@/services/dataProcessor';
+import { countDropProblem } from '@/services/datasetGuards';
 import type { MutualFund } from '@/types/mutualFund';
 import {
   DATASET_PATH,
+  isFundDataset,
   type FundDataset,
 } from '@/types/dataset';
 import {
@@ -20,6 +22,21 @@ import { FUNDS_CACHE_KEY, setLocalCache } from '@/utils/cache';
 export interface ExportOptions {
   filename?: string;
   includeTimestamp?: boolean;
+}
+
+/** Root of the dataset the app serves. Only a full sync may write here. */
+const PUBLISHED_DIR = 'public';
+/** Gitignored scratch root. Partial runs and CSV/JSON exports land here. */
+export const GENERATED_DIR = '__generated__';
+
+export interface DatasetWriteOptions {
+  /** Root the `data/` folder is written under. Defaults to the published one. */
+  outDir?: string;
+  /**
+   * Refuse to write when the fund count has fallen by more than this share (0-1)
+   * against the file already at the target. Unset means no comparison.
+   */
+  maxCountDrop?: number;
 }
 
 /**
@@ -131,13 +148,40 @@ export const exportToJSON = async (funds: MutualFund[], options: ExportOptions =
  * or refresh the browser cache when running in a tab.
  *
  * The Node branch is the one that matters: that file is what gets committed and
- * served, and is the app's primary data source.
+ * served, and is the app's primary data source. So it refuses to write an empty
+ * dataset, or one that has lost a large share of the funds in the file it would
+ * replace — a bad scrape should leave the last good dataset in place.
  */
-export const updateLocalCache = async (funds: MutualFund[]): Promise<void> => {
+export const updateLocalCache = async (
+  funds: MutualFund[],
+  { outDir = PUBLISHED_DIR, maxCountDrop }: DatasetWriteOptions = {},
+): Promise<void> => {
   if (typeof window !== 'undefined') {
     await setLocalCache(FUNDS_CACHE_KEY, funds);
     console.log('✅ Browser cache refreshed');
     return;
+  }
+
+  const target = `${outDir}/${DATASET_PATH}`;
+
+  if (outDir !== PUBLISHED_DIR) {
+    console.log(
+      `\n🧪 Partial run: writing to ${outDir}/data/. The published dataset in ${PUBLISHED_DIR}/data/ is untouched.`,
+    );
+  }
+
+  if (funds.length === 0) {
+    throw new Error(`Sync produced no funds. ${target} was not written.`);
+  }
+
+  if (maxCountDrop != null) {
+    const previous = await readFundCount(target);
+    const problem = previous == null ? null : countDropProblem(previous, funds.length, maxCountDrop);
+    if (problem) {
+      throw new Error(
+        `${problem} ${target} was not written. If the drop is real, re-run with a higher --max-count-drop.`,
+      );
+    }
   }
 
   const dataset: FundDataset = {
@@ -145,8 +189,6 @@ export const updateLocalCache = async (funds: MutualFund[]): Promise<void> => {
     count: funds.length,
     funds,
   };
-
-  const target = `public/${DATASET_PATH}`;
 
   try {
     const fs = await import('fs/promises');
@@ -178,6 +220,7 @@ export const updateLocalCache = async (funds: MutualFund[]): Promise<void> => {
  */
 export const writeHoldings = async (
   holdings: Record<string, FundHoldings>,
+  outDir: string = PUBLISHED_DIR,
 ): Promise<void> => {
   if (typeof window !== 'undefined') return;
 
@@ -193,7 +236,7 @@ export const writeHoldings = async (
     funds: holdings,
   };
 
-  const target = `public/${HOLDINGS_PATH}`;
+  const target = `${outDir}/${HOLDINGS_PATH}`;
 
   try {
     const fs = await import('fs/promises');
@@ -210,11 +253,22 @@ export const writeHoldings = async (
   }
 };
 
+/** Fund count of the dataset already at `target`, or null when there is none to compare with. */
+const readFundCount = async (target: string): Promise<number | null> => {
+  try {
+    const fs = await import('fs/promises');
+    const parsed: unknown = JSON.parse(await fs.readFile(target, 'utf-8'));
+    return isFundDataset(parsed) ? parsed.funds.length : null;
+  } catch {
+    return null;
+  }
+};
+
 /**
  * Generate filename with optional timestamp
  */
 const generateFilename = (base: string, extension: string, includeTimestamp: boolean): string => {
-  const folder = '__generated__';
+  const folder = GENERATED_DIR;
 
   if (!includeTimestamp) {
     return `${folder}/${base}.${extension}`;
