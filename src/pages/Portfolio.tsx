@@ -1,4 +1,5 @@
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { PreviewNotice } from '@/components/PreviewNotice';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
@@ -115,6 +116,7 @@ export default function Portfolio() {
 
   return (
     <div className="container mx-auto px-4 py-8">
+      <PreviewNotice />
       {/* Header */}
       <div className="mb-8">
         <h1 className="text-3xl font-bold text-foreground">Portfolio</h1>

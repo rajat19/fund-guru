@@ -55,6 +55,13 @@ export const formatCurrency = (value: Maybe): string => {
       });
 };
 
+/** "26 Sep 2026" from an ISO timestamp; null when absent or unparseable. */
+export const formatDate = (iso: string | null | undefined): string | null => {
+  const date = iso ? new Date(iso) : null;
+  if (!date || Number.isNaN(date.getTime())) return null;
+  return date.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+};
+
 /** Tailwind class for a return value, by sign and magnitude. */
 export const getReturnColor = (value: Maybe): string => {
   const n = toNumber(value);

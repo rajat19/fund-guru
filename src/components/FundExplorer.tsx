@@ -1,23 +1,32 @@
-import { useState, useMemo } from 'react';
-import {
-  useMutualFunds,
-  MutualFundsFilters,
-  DEFAULT_MIN_TRACK_RECORD_YEARS,
-} from '@/hooks/useMutualFunds';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { useMutualFunds, DEFAULT_MIN_TRACK_RECORD_YEARS } from '@/hooks/useMutualFunds';
 import { TRACK_RECORD_PRESETS } from '@/utils/trackRecord';
 import { useFundScores } from '@/hooks/useFundScores';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { getLoadedDatasetGeneratedAt } from '@/services/firebaseService';
 import { getCategoryColor, getRiskColor } from '@/utils/colors';
 import {
   formatCrore,
+  formatDate,
   formatPercent,
   formatRatio,
   formatReturn,
-  getReturnColor,
   maxOf,
   minOf,
   sortValue,
 } from '@/utils/format';
+import {
+  DEFAULT_SORT,
+  FILTER_KEYS,
+  MAX_COMPARE,
+  METRIC_COLUMNS,
+  PAGE_SIZE,
+  SORT_OPTIONS,
+  parseExplorerParams,
+} from '@/utils/explorerParams';
 import { FundCard } from './FundCard';
+import { FundTable } from './FundTable';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
@@ -48,6 +57,8 @@ import {
   SortAsc,
   SortDesc,
   GitCompare,
+  LayoutGrid,
+  Table2,
 } from 'lucide-react';
 import { schemeLabel } from '@/utils/schemeName';
 import { metricInfoFor } from '@/utils/metricInfo';
@@ -55,135 +66,155 @@ import { DirectionHint, MetricInfoTip } from '@/components/MetricInfoTip';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { MutualFund } from '@/types/mutualFund';
 
-type SortField = 'peerScore' | 'returns' | 'returns3Y' | 'returns5Y' | 'expenseRatio' | 'sharpeRatio' | 'alpha' | 'sortinoRatio' | 'aum' | 'fundName';
-type SortDirection = 'asc' | 'desc';
+type UrlInputProps = Omit<React.ComponentProps<typeof Input>, 'value' | 'onChange'> & {
+  value: string;
+  onCommit: (value: string) => void;
+};
+
+/**
+ * Input that owns its text while focused and mirrors `value` otherwise.
+ *
+ * The URL is the source of truth for the screen, but router updates are React
+ * transitions, and a controlled input fed from a transition drops characters
+ * and jumps the caret. So typing is local, and the URL only overwrites the box
+ * when the user is not in it (Clear filters, a nav link, back/forward).
+ */
+function UrlInput({ value, onCommit, ...props }: UrlInputProps) {
+  const [draft, setDraft] = useState(value);
+  const focused = useRef(false);
+
+  useEffect(() => {
+    if (!focused.current) setDraft(value);
+  }, [value]);
+
+  return (
+    <Input
+      {...props}
+      value={draft}
+      onFocus={() => {
+        focused.current = true;
+      }}
+      onBlur={() => {
+        focused.current = false;
+        setDraft(value);
+      }}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        onCommit(e.target.value);
+      }}
+    />
+  );
+}
+
+const NUMBER_FILTERS = [
+  { key: 'minReturn', label: 'Min 1Y Return (%)', placeholder: '0' },
+  { key: 'minReturn3Y', label: 'Min 3Y Return (%)', placeholder: '0' },
+  { key: 'minReturn5Y', label: 'Min 5Y Return (%)', placeholder: '0' },
+  { key: 'maxExpenseRatio', label: 'Max Expense Ratio (%)', placeholder: '2.0', step: '0.1' },
+  { key: 'minSharpeRatio', label: 'Min Sharpe Ratio', placeholder: '1.0', step: '0.1' },
+  { key: 'minAlpha', label: 'Min Alpha', placeholder: '0', step: '0.1' },
+  { key: 'minAUM', label: 'Min AUM (Cr)', placeholder: '500' },
+] as const;
 
 export function FundExplorer() {
-  const [filters, setFilters] = useState<MutualFundsFilters>({});
-  const [selectedFunds, setSelectedFunds] = useState<string[]>([]);
+  // Filters, sort, page and compare selection all live in the query string.
+  const [params, setParams] = useSearchParams();
+  const { filters, sort, dir, page, compare, view } = useMemo(
+    () => parseExplorerParams(params),
+    [params],
+  );
   const [showComparison, setShowComparison] = useState(false);
-  const [sortField, setSortField] = useState<SortField>('returns');
-  const [sortDirection, setSortDirection] = useState<SortDirection>('desc');
-  const [displayLimit, setDisplayLimit] = useState(20);
+  // Undefined until the user touches it: open on desktop, collapsed on mobile.
+  const [filtersOpen, setFiltersOpen] = useState<boolean>();
+  const isMobile = useIsMobile();
+  const resultsRef = useRef<HTMLDivElement>(null);
 
   const { data: allFunds = [], isLoading, error } = useMutualFunds(filters);
-  const { scoreOf } = useFundScores();
+  const { universe, breakdownOf } = useFundScores();
 
-  const fundHouses = useMemo(() => Array.from(new Set(allFunds.map(f => f.fundHouse))).filter(Boolean).sort(), [allFunds]);
-  const subCategories = useMemo(() => Array.from(new Set(allFunds.map(f => f.subCategory))).filter(Boolean).sort(), [allFunds]);
+  // From the unfiltered universe, so picking one house does not empty the list.
+  const fundHouses = useMemo(() => Array.from(new Set(universe.map(f => f.fundHouse))).filter(Boolean).sort(), [universe]);
+  const subCategories = useMemo(() => Array.from(new Set(universe.map(f => f.subCategory))).filter(Boolean).sort(), [universe]);
 
-  // Sort funds based on selected criteria
-  const sortedFunds = useMemo(() => [...allFunds]
-    .sort((a, b) => {
-      let aValue: number;
-      let bValue: number;
+  const sortedFunds = useMemo(() => {
+    const sign = dir === 'desc' ? -1 : 1;
+    const column = METRIC_COLUMNS.find((c) => c.field === sort);
+    // Peer Score is precomputed against the full universe, so filtering never moves it.
+    // A thin-data score is shrunk toward 50, which would otherwise outrank real
+    // low scores, so it sorts as missing: last, whatever the direction.
+    const peerScore = (fund: MutualFund) => {
+      const breakdown = breakdownOf(fund);
+      return breakdown.hasSufficientData ? breakdown.score : null;
+    };
+    const key = (fund: MutualFund) =>
+      sortValue(column ? column.value(fund) : peerScore(fund), dir);
 
-      switch (sortField) {
-        case 'peerScore':
-          // Precomputed against the full universe, so filtering never moves it.
-          aValue = scoreOf(a);
-          bValue = scoreOf(b);
-          break;
-        case 'returns':
-          aValue = sortValue(a.returns?.oneYear, sortDirection);
-          bValue = sortValue(b.returns?.oneYear, sortDirection);
-          break;
-        case 'returns3Y':
-          aValue = sortValue(a.returns?.threeYear, sortDirection);
-          bValue = sortValue(b.returns?.threeYear, sortDirection);
-          break;
-        case 'returns5Y':
-          aValue = sortValue(a.returns?.fiveYear, sortDirection);
-          bValue = sortValue(b.returns?.fiveYear, sortDirection);
-          break;
-        case 'expenseRatio':
-          aValue = sortValue(a.expenseRatio, sortDirection);
-          bValue = sortValue(b.expenseRatio, sortDirection);
-          break;
-        case 'sharpeRatio':
-          aValue = sortValue(a.ratios?.sharpeRatio, sortDirection);
-          bValue = sortValue(b.ratios?.sharpeRatio, sortDirection);
-          break;
-        case 'alpha':
-          aValue = sortValue(a.ratios?.alpha, sortDirection);
-          bValue = sortValue(b.ratios?.alpha, sortDirection);
-          break;
-        case 'sortinoRatio':
-          aValue = sortValue(a.ratios?.sortinoRatio, sortDirection);
-          bValue = sortValue(b.ratios?.sortinoRatio, sortDirection);
-          break;
-        case 'aum':
-          aValue = sortValue(a.aum, sortDirection);
-          bValue = sortValue(b.aum, sortDirection);
-          break;
-        case 'fundName':
-          return sortDirection === 'desc'
-            ? b.fundName.localeCompare(a.fundName)
-            : a.fundName.localeCompare(b.fundName);
-        default:
-          aValue = sortValue(a.returns?.oneYear, sortDirection);
-          bValue = sortValue(b.returns?.oneYear, sortDirection);
-      }
+    return [...allFunds].sort((a, b) =>
+      sort === 'fundName'
+        ? sign * a.schemeName.localeCompare(b.schemeName)
+        : // Ties, and missing vs missing (Infinity - Infinity is NaN), fall back
+          // to the better Peer Score so the order is deterministic.
+          sign * (key(a) - key(b)) || breakdownOf(b).score - breakdownOf(a).score,
+    );
+  }, [allFunds, sort, dir, breakdownOf]);
 
-      return sortDirection === 'desc' ? bValue - aValue : aValue - bValue;
-    })
-    .slice(0, displayLimit), [allFunds, sortField, sortDirection, displayLimit, scoreOf]);
+  const pageCount = Math.max(1, Math.ceil(sortedFunds.length / PAGE_SIZE));
+  const currentPage = Math.min(page, pageCount);
+  const firstIndex = (currentPage - 1) * PAGE_SIZE;
+  const pageFunds = sortedFunds.slice(firstIndex, firstIndex + PAGE_SIZE);
 
-  const handleFilterChange = (
-    key: keyof MutualFundsFilters,
-    value: string | number | undefined,
-  ) => {
-    setFilters((prev) => ({
-      ...prev,
-      [key]: value,
-    }));
-  };
+  /** Write params (undefined/'' removes one). Replaces, so Back leaves the Explorer. */
+  const update = (changes: Record<string, string | number | undefined>, resetPage = true) =>
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (resetPage) next.delete('page');
+        for (const [key, value] of Object.entries(changes)) {
+          if (value === undefined || value === '') next.delete(key);
+          else next.set(key, String(value));
+        }
+        return next;
+      },
+      { replace: true },
+    );
 
-  const clearFilters = () => {
-    setFilters({});
-  };
+  const clearFilters = () => update(Object.fromEntries(FILTER_KEYS.map((key) => [key, undefined])));
 
-  const handleSort = (field: SortField) => {
-    if (sortField === field) {
-      setSortDirection(sortDirection === 'asc' ? 'desc' : 'asc');
-    } else {
-      setSortField(field);
-      setSortDirection('desc');
-    }
-  };
-
-  const activeFiltersCount = Object.values(filters).filter(Boolean).length;
-
-  const handleFundSelection = (fundId: string) => {
-    setSelectedFunds((prev) => {
-      if (prev.includes(fundId)) {
-        return prev.filter((id) => id !== fundId);
-      } else if (prev.length < 4) {
-        // Limit to 4 funds for comparison
-        return [...prev, fundId];
-      }
-      return prev;
+  const handleSort = (field: string) => {
+    const nextDir =
+      sort === field
+        ? dir === 'asc' ? 'desc' : 'asc'
+        : (SORT_OPTIONS.find((option) => option.field === field)?.defaultDir ?? 'desc');
+    update({
+      sort: field === DEFAULT_SORT ? undefined : field,
+      dir: nextDir === 'desc' ? undefined : nextDir,
     });
   };
 
-  const selectedFundObjects = sortedFunds.filter((fund) => selectedFunds.includes(fund.id));
+  const goToPage = (target: number) => {
+    update({ page: target > 1 ? target : undefined }, false);
+    resultsRef.current?.scrollIntoView({ block: 'start' });
+  };
 
-  const SortButton = ({ field, children }: { field: SortField; children: React.ReactNode }) => (
-    <Button
-      variant={sortField === field ? 'default' : 'ghost'}
-      size="sm"
-      onClick={() => handleSort(field)}
-      className="h-8"
-    >
-      {children}
-      {sortField === field &&
-        (sortDirection === 'desc' ? (
-          <SortDesc className="ml-1 h-3 w-3" />
-        ) : (
-          <SortAsc className="ml-1 h-3 w-3" />
-        ))}
-    </Button>
-  );
+  const handleFundSelection = (fundId: string) => {
+    const next = compare.includes(fundId)
+      ? compare.filter((id) => id !== fundId)
+      : compare.length < MAX_COMPARE
+        ? [...compare, fundId]
+        : compare;
+    update({ compare: next.join(',') }, false);
+  };
+
+  const activeFiltersCount = FILTER_KEYS.filter((key) => params.has(key)).length;
+  const showFilters = filtersOpen ?? !isMobile;
+  const showCards = isMobile || view === 'cards';
+  const asOf = formatDate(getLoadedDatasetGeneratedAt());
+
+  // Looked up in the universe, not the current page: a shared URL must reproduce
+  // the comparison whatever the filters are.
+  const selectedFundObjects = compare
+    .map((id) => universe.find((fund) => fund.id === id))
+    .filter((fund): fund is MutualFund => !!fund);
 
   if (isLoading) {
     return (
@@ -209,40 +240,46 @@ export function FundExplorer() {
     <div className="space-y-6">
       <Card>
         <CardHeader>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <CardTitle className="flex items-center gap-2">
               <BarChart3 className="h-5 w-5 text-primary" />
               Fund Explorer
             </CardTitle>
-            <Badge variant="secondary" className="text-xs">
-              Top {displayLimit} Results
-            </Badge>
+            {asOf && (
+              <Badge variant="secondary" className="text-xs whitespace-nowrap">
+                Data as of {asOf}
+              </Badge>
+            )}
           </div>
         </CardHeader>
         <CardContent className="p-0">
-          <div className="sticky top-0 z-30 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80 border-b shadow-sm pt-6 px-6 pb-4 space-y-6 rounded-t-xl">
+          <div className="border-b px-4 sm:px-6 pb-4 space-y-4">
             {/* Search and Compare */}
             <div className="flex flex-col sm:flex-row gap-4">
               <div className="flex-1">
                 <div className="relative">
                   <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 h-4 w-4" />
-                  <Input
+                  <UrlInput
                     placeholder="Search funds by name or fund house..."
-                    value={filters.searchTerm || ''}
-                    onChange={(e) => handleFilterChange('searchTerm', e.target.value)}
+                    aria-label="Search funds"
+                    value={filters.searchTerm ?? ''}
+                    onCommit={(value) => update({ searchTerm: value })}
                     className="pl-10 h-10 bg-background"
                   />
                 </div>
               </div>
-              {selectedFunds.length > 0 && (
+              {selectedFundObjects.length > 0 && (
                 <Dialog open={showComparison} onOpenChange={setShowComparison}>
                   <DialogTrigger asChild>
                     <Button variant="default" className="whitespace-nowrap h-10 shadow-sm">
                       <GitCompare className="h-4 w-4 mr-2" />
-                      Compare ({selectedFunds.length})
+                      Compare ({selectedFundObjects.length})
                     </Button>
                   </DialogTrigger>
-                  <DialogContent className="max-w-6xl max-h-[90vh] overflow-y-auto">
+                  <DialogContent
+                    className="max-w-6xl max-h-[90vh] overflow-y-auto"
+                    aria-describedby={undefined}
+                  >
                     <DialogHeader>
                       <DialogTitle>Fund Comparison</DialogTitle>
                     </DialogHeader>
@@ -252,223 +289,277 @@ export function FundExplorer() {
               )}
             </div>
 
-            {/* Grid Filters */}
-            <div className="space-y-4 p-4 bg-muted/30 rounded-lg">
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Category</label>
-                  <Select
-                    value={filters.category || 'all'}
-                    onValueChange={(value) => handleFilterChange('category', value === 'all' ? undefined : value)}
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="All Categories" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">All Categories</SelectItem>
-                      <SelectItem value="Equity">Equity</SelectItem>
-                      <SelectItem value="Debt">Debt</SelectItem>
-                      <SelectItem value="Hybrid">Hybrid</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Sub Category</label>
-                  <Select
-                    value={filters.subCategory || 'all'}
-                    onValueChange={(value) => handleFilterChange('subCategory', value === 'all' ? undefined : value)}
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="All Sub Categories" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">All Sub Categories</SelectItem>
-                      {subCategories.map(sc => (
-                        <SelectItem key={sc} value={sc}>{sc}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Fund House</label>
-                  <Select
-                    value={filters.fundHouse || 'all'}
-                    onValueChange={(value) => handleFilterChange('fundHouse', value === 'all' ? undefined : value)}
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="All Fund Houses" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">All Fund Houses</SelectItem>
-                      {fundHouses.map(fh => (
-                        <SelectItem key={fh} value={fh}>{fh}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Risk Level</label>
-                  <Select
-                    value={filters.riskLevel || 'all'}
-                    onValueChange={(value) => handleFilterChange('riskLevel', value === 'all' ? undefined : value)}
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="All Risk Levels" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">All Risk Levels</SelectItem>
-                      <SelectItem value="Low">Low Risk</SelectItem>
-                      <SelectItem value="Moderate">Moderate Risk</SelectItem>
-                      <SelectItem value="Moderately High">Moderately High Risk</SelectItem>
-                      <SelectItem value="High">High Risk</SelectItem>
-                      <SelectItem value="Very High">Very High Risk</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Minimum track record</label>
-                  <Select
-                    value={String(filters.minTrackRecordYears ?? DEFAULT_MIN_TRACK_RECORD_YEARS)}
-                    onValueChange={(value) => handleFilterChange('minTrackRecordYears', Number(value))}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {TRACK_RECORD_PRESETS.map((preset) => (
-                        <SelectItem key={preset.years} value={String(preset.years)}>
-                          {preset.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Min 1Y Return (%)</label>
-                  <Input type="number" placeholder="0" value={filters.minReturn || ''} onChange={(e) => handleFilterChange('minReturn', e.target.value ? Number(e.target.value) : undefined)} />
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Min 3Y Return (%)</label>
-                  <Input type="number" placeholder="0" value={filters.minReturn3Y || ''} onChange={(e) => handleFilterChange('minReturn3Y', e.target.value ? Number(e.target.value) : undefined)} />
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Min 5Y Return (%)</label>
-                  <Input type="number" placeholder="0" value={filters.minReturn5Y || ''} onChange={(e) => handleFilterChange('minReturn5Y', e.target.value ? Number(e.target.value) : undefined)} />
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Max Expense Ratio (%)</label>
-                  <Input type="number" step="0.1" placeholder="2.0" value={filters.maxExpenseRatio || ''} onChange={(e) => handleFilterChange('maxExpenseRatio', e.target.value ? Number(e.target.value) : undefined)} />
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Min Sharpe Ratio</label>
-                  <Input type="number" step="0.1" placeholder="1.0" value={filters.minSharpeRatio || ''} onChange={(e) => handleFilterChange('minSharpeRatio', e.target.value ? Number(e.target.value) : undefined)} />
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Min Alpha</label>
-                  <Input type="number" step="0.1" placeholder="0" value={filters.minAlpha || ''} onChange={(e) => handleFilterChange('minAlpha', e.target.value ? Number(e.target.value) : undefined)} />
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Min AUM (Cr)</label>
-                  <Input type="number" placeholder="500" value={filters.minAUM || ''} onChange={(e) => handleFilterChange('minAUM', e.target.value ? Number(e.target.value) : undefined)} />
-                </div>
-              </div>
-              
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8"
+                aria-expanded={showFilters}
+                onClick={() => setFiltersOpen(!showFilters)}
+              >
+                <SlidersHorizontal className="h-4 w-4 mr-2" />
+                Filters
+                {activeFiltersCount > 0 && (
+                  <Badge variant="secondary" className="ml-2 h-5 px-1.5 text-xs">
+                    {activeFiltersCount}
+                  </Badge>
+                )}
+              </Button>
               {activeFiltersCount > 0 && (
-                <div className="pt-2">
-                  <Button
-                    onClick={clearFilters}
-                    variant="ghost"
-                    size="sm"
-                    className="h-8 whitespace-nowrap text-muted-foreground hover:text-foreground"
-                  >
-                    Clear All Filters
-                  </Button>
-                </div>
+                <Button
+                  onClick={clearFilters}
+                  variant="ghost"
+                  size="sm"
+                  className="h-8 whitespace-nowrap text-muted-foreground hover:text-foreground"
+                >
+                  Clear All Filters
+                </Button>
+              )}
+              {/* Phones always get cards; the table needs the width. */}
+              {!isMobile && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-8 ml-auto"
+                  onClick={() => update({ view: showCards ? undefined : 'cards' }, false)}
+                >
+                  {showCards ? (
+                    <Table2 className="h-4 w-4 mr-2" />
+                  ) : (
+                    <LayoutGrid className="h-4 w-4 mr-2" />
+                  )}
+                  {showCards ? 'Table view' : 'Card view'}
+                </Button>
               )}
             </div>
 
-            {/* Sort Options */}
-            <div className="flex flex-wrap gap-2 items-center pt-2">
-              <span className="text-sm font-medium text-muted-foreground mr-1">Sort by:</span>
-              <SortButton field="peerScore">Peer Score</SortButton>
-              <SortButton field="returns">1Y Return</SortButton>
-              <SortButton field="returns3Y">3Y Return</SortButton>
-              <SortButton field="returns5Y">5Y Return</SortButton>
-              <SortButton field="expenseRatio">Expense Ratio</SortButton>
-              <SortButton field="sharpeRatio">Sharpe</SortButton>
-              <SortButton field="alpha">Alpha</SortButton>
-              <SortButton field="aum">AUM</SortButton>
-              <SortButton field="fundName">Name</SortButton>
-            </div>
+            {/* Grid Filters */}
+            {showFilters && (
+              <div className="p-4 bg-muted/30 rounded-lg">
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+                  <div className="space-y-2">
+                    <label className="text-sm font-medium">Category</label>
+                    <Select
+                      value={filters.category || 'all'}
+                      onValueChange={(value) => update({ category: value === 'all' ? undefined : value })}
+                    >
+                      <SelectTrigger>
+                        <SelectValue placeholder="All Categories" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">All Categories</SelectItem>
+                        <SelectItem value="Equity">Equity</SelectItem>
+                        <SelectItem value="Debt">Debt</SelectItem>
+                        <SelectItem value="Hybrid">Hybrid</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="text-sm font-medium">Sub Category</label>
+                    <Select
+                      value={filters.subCategory || 'all'}
+                      onValueChange={(value) => update({ subCategory: value === 'all' ? undefined : value })}
+                    >
+                      <SelectTrigger>
+                        <SelectValue placeholder="All Sub Categories" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">All Sub Categories</SelectItem>
+                        {subCategories.map(sc => (
+                          <SelectItem key={sc} value={sc}>{sc}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="text-sm font-medium">Fund House</label>
+                    <Select
+                      value={filters.fundHouse || 'all'}
+                      onValueChange={(value) => update({ fundHouse: value === 'all' ? undefined : value })}
+                    >
+                      <SelectTrigger>
+                        <SelectValue placeholder="All Fund Houses" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">All Fund Houses</SelectItem>
+                        {fundHouses.map(fh => (
+                          <SelectItem key={fh} value={fh}>{fh}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="text-sm font-medium">Risk Level</label>
+                    <Select
+                      value={filters.riskLevel || 'all'}
+                      onValueChange={(value) => update({ riskLevel: value === 'all' ? undefined : value })}
+                    >
+                      <SelectTrigger>
+                        <SelectValue placeholder="All Risk Levels" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">All Risk Levels</SelectItem>
+                        <SelectItem value="Low">Low Risk</SelectItem>
+                        <SelectItem value="Moderate">Moderate Risk</SelectItem>
+                        <SelectItem value="Moderately High">Moderately High Risk</SelectItem>
+                        <SelectItem value="High">High Risk</SelectItem>
+                        <SelectItem value="Very High">Very High Risk</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="text-sm font-medium">Minimum track record</label>
+                    <Select
+                      value={String(filters.minTrackRecordYears ?? DEFAULT_MIN_TRACK_RECORD_YEARS)}
+                      onValueChange={(value) =>
+                        update({
+                          minTrackRecordYears:
+                            Number(value) === DEFAULT_MIN_TRACK_RECORD_YEARS ? undefined : value,
+                        })
+                      }
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {TRACK_RECORD_PRESETS.map((preset) => (
+                          <SelectItem key={preset.years} value={String(preset.years)}>
+                            {preset.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  {NUMBER_FILTERS.map(({ key, label, ...inputProps }) => (
+                    <div key={key} className="space-y-2">
+                      <label className="text-sm font-medium" htmlFor={`filter-${key}`}>
+                        {label}
+                      </label>
+                      <UrlInput
+                        id={`filter-${key}`}
+                        type="number"
+                        {...inputProps}
+                        value={filters[key]?.toString() ?? ''}
+                        onCommit={(value) => update({ [key]: value })}
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Sort Options: the table sorts from its own headers. */}
+            {showCards && (
+              <div className="flex flex-wrap gap-2 items-center">
+                <span className="text-sm font-medium text-muted-foreground mr-1">Sort by:</span>
+                {SORT_OPTIONS.map(({ field, label }) => (
+                  <Button
+                    key={field}
+                    variant={sort === field ? 'default' : 'ghost'}
+                    size="sm"
+                    onClick={() => handleSort(field)}
+                    className="h-8"
+                  >
+                    {label}
+                    {sort === field &&
+                      (dir === 'desc' ? (
+                        <SortDesc className="ml-1 h-3 w-3" />
+                      ) : (
+                        <SortAsc className="ml-1 h-3 w-3" />
+                      ))}
+                  </Button>
+                ))}
+              </div>
+            )}
           </div>
 
-          <div className="p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="space-y-1">
-                <p className="text-sm text-muted-foreground">
-                  Showing top {sortedFunds.length} funds {allFunds.length > displayLimit && `(of ${allFunds.length} total)`}
-                  {selectedFunds.length > 0 && (
-                    <span className="ml-2">• {selectedFunds.length} selected for comparison</span>
-                  )}
-                </p>
-                {allFunds.length > displayLimit && (
-                  <p className="text-xs text-muted-foreground">
-                    Sorted by {sortField === 'peerScore' ? 'Peer Score' :
-                              sortField === 'returns' ? '1Y Returns' : 
-                              sortField === 'returns3Y' ? '3Y Returns' :
-                              sortField === 'returns5Y' ? '5Y Returns' :
-                              sortField === 'expenseRatio' ? 'Expense Ratio' :
-                              sortField === 'sharpeRatio' ? 'Sharpe Ratio' :
-                              sortField === 'alpha' ? 'Alpha' :
-                              sortField === 'sortinoRatio' ? 'Sortino Ratio' :
-                              sortField === 'aum' ? 'AUM' : 'Fund Name'} 
-                    ({sortDirection === 'desc' ? 'High to Low' : 'Low to High'})
-                  </p>
+          <div ref={resultsRef} className="p-4 sm:p-6 space-y-4 scroll-mt-28">
+            <div className="flex items-center justify-between gap-4">
+              <p className="text-sm text-muted-foreground">
+                <span className="font-semibold text-foreground">
+                  {sortedFunds.length.toLocaleString('en-IN')}
+                </span>{' '}
+                of {universe.length.toLocaleString('en-IN')} funds match
+                {sortedFunds.length > 0 && (
+                  <>
+                    {' '}
+                    · showing {firstIndex + 1}–{firstIndex + pageFunds.length}
+                  </>
                 )}
-              </div>
-              {selectedFunds.length > 0 && (
-                <Button variant="outline" size="sm" onClick={() => setSelectedFunds([])}>
+                {filters.minTrackRecordYears === undefined && (
+                  <>
+                    {' '}
+                    · funds with under {DEFAULT_MIN_TRACK_RECORD_YEARS} years of history are hidden
+                    by default
+                  </>
+                )}
+                {selectedFundObjects.length > 0 && (
+                  <> · {selectedFundObjects.length} selected for comparison</>
+                )}
+              </p>
+              {compare.length > 0 && (
+                <Button variant="outline" size="sm" onClick={() => update({ compare: undefined }, false)}>
                   Clear Selection
                 </Button>
               )}
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {sortedFunds.map((fund) => (
-                <div key={fund.id} className="relative">
-                  <div className="absolute top-2 right-2 z-10">
-                    <Checkbox
-                      checked={selectedFunds.includes(fund.id)}
-                      onCheckedChange={() => handleFundSelection(fund.id)}
-                      disabled={!selectedFunds.includes(fund.id) && selectedFunds.length >= 4}
-                      className="bg-white/90 backdrop-blur-sm"
-                    />
+            {showCards ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {pageFunds.map((fund) => (
+                  <div key={fund.id} className="relative">
+                    <div className="absolute top-2 right-2 z-10">
+                      <Checkbox
+                        aria-label={`Compare ${fund.schemeName}`}
+                        checked={compare.includes(fund.id)}
+                        onCheckedChange={() => handleFundSelection(fund.id)}
+                        disabled={!compare.includes(fund.id) && compare.length >= MAX_COMPARE}
+                        className="bg-white/90 backdrop-blur-sm"
+                      />
+                    </div>
+                    <FundCard fund={fund} showScore={true} />
                   </div>
-                  <FundCard fund={fund} showScore={true} />
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            ) : (
+              pageFunds.length > 0 && (
+                <FundTable
+                  funds={pageFunds}
+                  sort={sort}
+                  dir={dir}
+                  onSort={handleSort}
+                  selected={compare}
+                  onToggleSelected={handleFundSelection}
+                  breakdownOf={breakdownOf}
+                />
+              )
+            )}
 
-            {/* Load More Button */}
-            {allFunds.length > displayLimit && (
-              <div className="flex justify-center pt-6">
-                <Button 
-                  variant="outline" 
-                  onClick={() => setDisplayLimit(prev => Math.min(prev + 20, allFunds.length))}
-                  disabled={displayLimit >= allFunds.length}
+            {pageCount > 1 && (
+              <div className="flex items-center justify-center gap-3 pt-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={currentPage === 1}
+                  onClick={() => goToPage(currentPage - 1)}
                 >
-                  Load More ({Math.min(20, allFunds.length - displayLimit)} more)
+                  Previous
+                </Button>
+                <span className="text-sm text-muted-foreground">
+                  Page {currentPage} of {pageCount}
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={currentPage === pageCount}
+                  onClick={() => goToPage(currentPage + 1)}
+                >
+                  Next
                 </Button>
               </div>
             )}
@@ -485,8 +576,8 @@ export function FundExplorer() {
             )}
           </div>
 
-          {selectedFunds.length > 1 && (
-            <div className="mt-6">
+          {selectedFundObjects.length > 1 && (
+            <div className="p-4 sm:p-6 pt-0 sm:pt-0">
               <Card>
                 <CardHeader>
                   <CardTitle>Quick Comparison</CardTitle>
@@ -495,7 +586,7 @@ export function FundExplorer() {
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
                     <div>
                       <span className="font-medium">Selected:</span>
-                      <p className="text-muted-foreground">{selectedFunds.length} funds</p>
+                      <p className="text-muted-foreground">{selectedFundObjects.length} funds</p>
                     </div>
                     <div>
                       <span className="font-medium">Best 1Y Return:</span>

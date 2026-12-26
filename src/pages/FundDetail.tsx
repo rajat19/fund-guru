@@ -1,4 +1,4 @@
-import { useParams, useNavigate } from 'react-router-dom';
+import { useLocation, useParams, useNavigate } from 'react-router-dom';
 import { useFundById } from '@/hooks/useMutualFunds';
 import { useFundScores } from '@/hooks/useFundScores';
 import { formatCrore, formatPercent, maxOf } from '@/utils/format';
@@ -47,6 +47,7 @@ function bestReturnPeriod(fund: MutualFund): string {
 export default function FundDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const { data: fund, isLoading, error } = useFundById(id || '');
   const { breakdownOf } = useFundScores();
@@ -126,7 +127,14 @@ export default function FundDetail() {
         <div className="container mx-auto px-4 py-8">
           {/* Header */}
           <div className="flex items-center gap-4 mb-8">
-            <Button variant="outline" size="icon" onClick={() => navigate('/')}>
+            {/* Back to the screen you came from (an Explorer URL carries its filters).
+                'default' is the first entry of the session: nothing to go back to. */}
+            <Button
+              variant="outline"
+              size="icon"
+              aria-label="Back"
+              onClick={() => (location.key === 'default' ? navigate('/') : navigate(-1))}
+            >
               <ArrowLeft className="h-4 w-4" />
             </Button>
             <div className="flex-1">
