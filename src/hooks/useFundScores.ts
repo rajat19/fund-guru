@@ -57,7 +57,10 @@ export const useFundScores = () => {
     [breakdowns, context],
   );
 
-  const scoreOf = useCallback((fund: MutualFund): number => breakdownOf(fund).score, [breakdownOf]);
+  const scoreOf = useCallback(
+    (fund: MutualFund): number | null => breakdownOf(fund).score,
+    [breakdownOf],
+  );
 
   const rank = useCallback(
     (funds: MutualFund[]): ScoredFund[] => rankFundsWithContext(funds, context),

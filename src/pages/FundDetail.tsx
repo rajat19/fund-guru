@@ -142,7 +142,9 @@ export default function FundDetail() {
               <p className="text-lg text-muted-foreground">{fund.fundHouse}</p>
             </div>
             <div className="text-right">
-              <div className="text-3xl font-bold text-primary">{breakdown.score.toFixed(1)}</div>
+              <div className="text-3xl font-bold text-primary">
+                {breakdown.score != null ? breakdown.score.toFixed(1) : 'Not scored'}
+              </div>
               <div className="text-sm text-muted-foreground">
                 Peer Score vs {breakdown.peerGroup}
               </div>
@@ -336,7 +338,7 @@ export default function FundDetail() {
                   <div className="flex justify-between items-center">
                     <span className="text-sm text-muted-foreground">Peer Score</span>
                     <span className="font-semibold text-primary">
-                      {breakdown.score.toFixed(1)} / 100
+                      {breakdown.score != null ? `${breakdown.score.toFixed(1)} / 100` : 'Not scored'}
                     </span>
                   </div>
                   <div className="flex justify-between items-center">
@@ -351,17 +353,27 @@ export default function FundDetail() {
                       {(breakdown.coverage * 100).toFixed(0)}%
                     </span>
                   </div>
+                  {breakdown.periods.map((period) => (
+                    <div key={period.label} className="flex justify-between items-center">
+                      <span className="text-sm text-muted-foreground">{period.label}</span>
+                      <span className="font-semibold">
+                        {period.annualisedReturn.toFixed(1)}% a year · ahead of{' '}
+                        {Math.round(period.percentile)}% of peers
+                      </span>
+                    </div>
+                  ))}
                   {/*
-                    The score is pulled toward 50 when coverage is low, so
-                    showing the unshrunk number makes the gap explicit rather
-                    than leaving the score looking arbitrary.
+                    Every reason, not just the first: this is the page someone
+                    lands on to find out why a fund is missing from a list.
                   */}
-                  {!breakdown.hasSufficientData && (
+                  {breakdown.exclusions.length > 0 && (
                     <div className="text-xs text-amber-600 dark:text-amber-400 border-t border-border pt-3">
-                      Scored on {(breakdown.coverage * 100).toFixed(0)}% of the metrics, so the
-                      score is pulled toward the neutral 50. On the metrics that are available it
-                      would rate {breakdown.measuredScore.toFixed(1)} — but with this little
-                      history that number is not evidence of much. Excluded from ranked lists.
+                      Not in ranked lists:
+                      <ul className="list-disc pl-4 mt-1 space-y-1">
+                        {breakdown.exclusions.map((reason) => (
+                          <li key={reason}>{reason}</li>
+                        ))}
+                      </ul>
                     </div>
                   )}
                   <div className="flex justify-between items-center">

@@ -141,13 +141,13 @@ export function SIPTracker() {
         let recommendation: 'continue' | 'pause' | 'stop' = 'continue';
         let reason = '';
 
-        if (score < 50) {
+        if (score != null && score < 50) {
           recommendation = 'stop';
           reason = 'Low scoring fund with poor risk-adjusted returns';
         } else if (performance < -5) {
           recommendation = 'pause';
           reason = 'Current performance is significantly negative';
-        } else if (score > 70 && performance > 10) {
+        } else if (score != null && score > 70 && performance > 10) {
           recommendation = 'continue';
           reason = 'Excellent performance and high score';
         } else {

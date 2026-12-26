@@ -106,21 +106,18 @@ export function FundTable({
                 className={cn(
                   NUMERIC,
                   'font-semibold',
-                  breakdown.hasSufficientData ? 'text-primary' : 'text-muted-foreground',
+                  breakdown.exclusions.length === 0 ? 'text-primary' : 'text-muted-foreground',
                 )}
-                title={
-                  breakdown.hasSufficientData
-                    ? undefined
-                    : `Limited data — ${Math.round(breakdown.coverage * 100)}% of metrics available`
-                }
+                // Why the fund is left out of ranked lists; every reason is on its page.
+                title={breakdown.exclusions[0]}
               >
-                {!breakdown.hasSufficientData && (
+                {breakdown.exclusions.length > 0 && (
                   <AlertTriangle
                     className="mr-1 inline h-3 w-3 text-amber-600 dark:text-amber-400"
-                    aria-label="Limited data"
+                    aria-label="Not in ranked lists"
                   />
                 )}
-                {breakdown.score.toFixed(1)}
+                {breakdown.score != null ? breakdown.score.toFixed(1) : 'Not scored'}
               </TableCell>
               {METRIC_COLUMNS.map((column) => {
                 const value = column.value(fund);

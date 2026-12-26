@@ -1,158 +1,233 @@
 import { MutualFund, RiskLevel } from '@/types/mutualFund';
-import { fundKindOf, peerGroupKey, trackerGroupOf, type FundKind } from '@/utils/fundKind';
+import {
+  fundKindOf,
+  indexGroupKey,
+  isSectorBet,
+  peerGroupKey,
+  trackerGroupOf,
+  type FundKind,
+} from '@/utils/fundKind';
 import { toNumber, type NumericLike } from '@/utils/number';
-import { trackRecordOf, type TrackRecord } from '@/utils/trackRecord';
+import { longestReturnHorizonYears, trackRecordOf, type TrackRecord } from '@/utils/trackRecord';
 
 /**
  * Scoring model
  * -------------
- * Every metric is converted to a *percentile within the fund's own peer group*
- * before being weighted. The peer group is the set of funds doing the same job
- * — same index for a tracker, same sector for a sector fund, sub-category for
- * the rest — and is defined in utils/fundKind.ts.
+ * Two stages, kept separate on purpose.
  *
- * This matters for three reasons:
+ * **Gates** decide whether a fund belongs in a curated list at all. They are
+ * yes/no questions about things that are knowable and durable — how much
+ * history there is, how big the fund is, what it costs — and each failure is
+ * reported as a sentence (`exclusions` on ScoreBreakdown).
  *
- *  1. Units stop mattering. A 3Y CAGR in percent, a Sharpe ratio around 1, and
- *     an expense ratio in percent are not addable quantities. Percentiles are.
- *  2. Categories stop competing unfairly. A small-cap fund returning 22% and a
- *     liquid fund returning 7% can both be top-decile *for what they are*.
- *  3. Weights become interpretable. With every input on a 0-100 scale and the
- *     weights summing to 1, the output is a 0-100 score and a weight of 0.20
- *     genuinely means "20% of the decision".
+ * **The score** ranks what is left. Every signal is converted to a *percentile
+ * within the fund's own peer group* (defined in utils/fundKind.ts) so that units
+ * stop mattering and a weight of 0.3 genuinely means "30% of the decision".
  *
- * Funds missing a metric are scored on the metrics they do have, with weights
- * renormalised over what was available — see `coverage` on ScoreBreakdown.
+ * Three signals, because that is how many there are. The previous model
+ * weighted eleven metrics, but nine of them were the same trailing return seen
+ * from different angles: on the 2026-09 dataset the score had a 0.97 rank
+ * correlation with the 3Y return alone, and the eleven carried about 1.7
+ * independent signals between them. The three here measure different things
+ * (pairwise rank correlations of +0.22, -0.35 and +0.10 on the same data):
  *
- * Trackers are the exception to "every metric": see TRACKER_WEIGHTS.
+ *  1. **Consistency** — how the fund stood against its peers in each of three
+ *     non-overlapping periods, rather than one trailing number that a single
+ *     strong year can carry.
+ *  2. **Cost** — the expense ratio, the one input known in advance.
+ *  3. **Volatility** — a return ranking is partly a ranking of risk taken
+ *     (+0.42 rank correlation between return and volatility inside a peer
+ *     group), so lower volatility is scored separately.
+ *
+ * None of this is a forecast. On the same dataset nothing here predicted the
+ * following year's ranking, and neither did the model it replaced; the gates and
+ * signals are chosen because they are explainable and because cost is the best
+ * documented predictor of fund outcomes, not because they were shown to work.
  */
 
+/** Weights for actively managed equity funds. The only configurable set. */
 export interface ScoringWeights {
-  returns: {
-    sixMonth: number;
-    oneYear: number;
-    threeYear: number;
-    fiveYear: number;
-  };
-  expenseRatio: number;
-  sharpeRatio: number;
-  sortinoRatio: number;
-  alpha: number;
-  informationRatio: number;
-  /** How far the fund beat its own category average, averaged over 1Y/3Y/5Y. */
-  categoryOutperformance: number;
-  /** Stability of the fund's category rank across 1Y/3Y/5Y. */
   consistency: number;
+  cost: number;
+  volatility: number;
+}
+
+export const defaultWeights: ScoringWeights = {
+  consistency: 0.5,
+  cost: 0.3,
+  volatility: 0.2,
+};
+
+export type MetricKey = 'consistency' | 'cost' | 'volatility' | 'tracking3y' | 'tracking1y';
+
+export const METRIC_LABELS: Record<MetricKey, string> = {
+  consistency: 'Consistency across periods',
+  cost: 'Low expense ratio',
+  volatility: 'Low volatility',
+  tracking3y: '3Y return against funds on the same index',
+  tracking1y: '1Y return against funds on the same index',
+};
+
+type MetricWeights = Partial<Record<MetricKey, number>>;
+
+/**
+ * What kind of ranking problem a fund is. Different from FundKind: a liquid fund
+ * and a small-cap fund are both 'active', and need opposite treatment.
+ */
+type Profile = 'equity' | 'hybrid' | 'debt' | 'cash' | 'tracker';
+
+interface ProfileRules {
+  /** Null means the configurable ScoringWeights apply. */
+  weights: MetricWeights | null;
+  /** Longest return horizon the fund must have, in years. */
+  minHistoryYears: 1 | 3 | 5;
+  /** Assets under management floor, in rupees crore. */
+  minAumCr: number;
   /**
-   * Strength of the risk tilt. Applied as a multiplier *after* the weighted
-   * percentile sum, so it is deliberately NOT part of the weight sum.
-   * 0 ignores risk entirely; 0.1 gives a +/-10% swing between the safest and
-   * riskiest buckets.
+   * Funds needed in the peer group before the fund can appear in a ranked list.
+   * Two is the floor for a percentile to exist at all; small groups are
+   * otherwise handled by shrinking the score toward neutral.
    */
-  riskAdjustment: number;
+  minPeers: number;
+  /** Exclude the costliest quarter of the peer group. */
+  costGate?: boolean;
+  /** Exclude funds below the peer median in every period. */
+  laggardGate?: boolean;
+  /** Exclude funds yielding well above their peers. */
+  yieldGate?: boolean;
 }
 
 /**
- * Long horizons carry most of the weight on purpose. Trailing 6M and 1Y
- * numbers are extremely sensitive to the start date, and ranking on them
- * produces a list of whatever ran hot recently rather than what has compounded.
+ * The thresholds are judgement, not evidence: no study gives a rupee figure
+ * below which a fund is too small. They are here in one table so they can be
+ * argued with.
+ *
+ *  - **cash** (overnight to low duration, and arbitrage): the whole peer group's
+ *    1Y returns span 0.1-0.2 points, about the spread of the expense ratios, so
+ *    ranking on return is ranking on noise. Cost decides.
+ *  - **debt**: cost first. Past return in debt persists (rank correlation +0.45
+ *    between non-overlapping periods) but tracks yield, which is credit and
+ *    duration risk rather than skill.
+ *  - **hybrid**: volatility counts for more because funds in one sub-category
+ *    hold very different amounts of equity (31-70% in Multi Asset Allocation),
+ *    and raw return rewards whoever holds the most.
+ *  - **tracker**: alpha, Sharpe and "beat the category" all measure distance
+ *    from the index, which a tracker is built to have none of. Inside a
+ *    same-index group the return percentile *is* the tracking difference. 5Y is
+ *    left out because only one tracker in five has it.
  */
-export const defaultWeights: ScoringWeights = {
-  returns: {
-    sixMonth: 0.05,
-    oneYear: 0.1,
-    threeYear: 0.2,
-    fiveYear: 0.2,
+const PROFILE_RULES: Record<Profile, ProfileRules> = {
+  equity: {
+    weights: null,
+    minHistoryYears: 5,
+    minAumCr: 500,
+    minPeers: 2,
+    costGate: true,
+    laggardGate: true,
   },
-  expenseRatio: 0.1,
-  sharpeRatio: 0.1,
-  sortinoRatio: 0.05,
-  alpha: 0.05,
-  informationRatio: 0.05,
-  categoryOutperformance: 0.05,
-  consistency: 0.05,
-  riskAdjustment: 0.1,
+  hybrid: {
+    weights: { consistency: 0.4, cost: 0.3, volatility: 0.3 },
+    minHistoryYears: 5,
+    minAumCr: 500,
+    minPeers: 2,
+    costGate: true,
+  },
+  debt: {
+    weights: { consistency: 0.3, cost: 0.5, volatility: 0.2 },
+    minHistoryYears: 5,
+    minAumCr: 500,
+    minPeers: 2,
+    yieldGate: true,
+  },
+  cash: {
+    weights: { cost: 0.8, volatility: 0.2 },
+    minHistoryYears: 3,
+    minAumCr: 1000,
+    minPeers: 2,
+    yieldGate: true,
+  },
+  tracker: {
+    weights: { tracking3y: 0.4, tracking1y: 0.2, cost: 0.4 },
+    minHistoryYears: 1,
+    minAumCr: 100,
+    minPeers: 3,
+  },
+};
+
+const CASH_LIKE = new Set([
+  'Overnight',
+  'Liquid',
+  'Money Market',
+  'Ultra Short Duration',
+  'Low Duration',
+  'Arbitrage',
+]);
+
+const subCategoryOf = (fund: MutualFund): string => (fund.subCategory ?? '').trim();
+
+const profileOf = (fund: MutualFund, kind: FundKind): Profile => {
+  if (kind === 'tracker') return 'tracker';
+  if (CASH_LIKE.has(subCategoryOf(fund))) return 'cash';
+  if (fund.category === 'Debt') return 'debt';
+  if (fund.category === 'Hybrid') return 'hybrid';
+  return 'equity';
 };
 
 /**
- * What a tracker is scored on, in place of the configurable weights.
- *
- * Alpha, information ratio, Sharpe and "beat the category" all measure distance
- * from the index, which a tracker is built to have none of — and it carries
- * alpha for only 27% of trackers in the dataset anyway. What separates two
- * funds on one index is how much of the index return reaches the investor and
- * what it costs. Inside a same-index group the return percentile *is* the
- * tracking difference: among 24 Nifty 50 funds the 1Y returns span 0.69 points
- * and fall 0.92 points per point of expense ratio.
- *
- * Fixed rather than configurable: these are not preferences. 5Y is left out
- * because only one tracker in five has it, and scoring on it would shrink the
- * rest toward 50 for being young rather than for tracking badly.
+ * Sector and thematic funds need a real field to be ranked in. Splitting them
+ * by sector and theme is what makes their percentiles mean something, and it
+ * also leaves some themes with two or three funds, where "best" is an accident.
  */
-const TRACKER_WEIGHTS: Omit<ScoringWeights, 'riskAdjustment'> = {
-  returns: { sixMonth: 0, oneYear: 0.2, threeYear: 0.4, fiveYear: 0 },
-  expenseRatio: 0.4,
-  sharpeRatio: 0,
-  sortinoRatio: 0,
-  alpha: 0,
-  informationRatio: 0,
-  categoryOutperformance: 0,
-  consistency: 0,
-};
+const MIN_SECTOR_PEERS = 5;
+
+/** Costliest share of a peer group that the cost gate removes, in percent. */
+const COSTLIEST_SHARE = 25;
+
+/**
+ * How far above the peer median a debt fund's yield may sit, in points. Yield
+ * is the only risk proxy the feed carries for debt — no credit ratings, no
+ * duration — and a fund out-yielding its peers by this much is taking credit or
+ * duration risk they are not.
+ */
+const MAX_YIELD_OVER_PEERS = 0.5;
 
 /**
  * A tracker whose 1Y return is further than this from the median of the funds
  * on its index is not tracking that index — the benchmark label is wrong, or
- * the tracking is. Either way it has no business in that ranking. SEBI caps
- * tracking error for equity index funds at 2%; this is tighter because it is
- * a gap between funds on the same index, not between a fund and the index.
+ * the tracking is. SEBI caps tracking error for equity index funds at 2%; this
+ * is tighter because it is a gap between funds on the same index.
  */
 const TRACKER_MAX_GAP_FROM_PEERS = 1.5;
 
 /**
- * Risk tilt per SEBI riskometer bucket. Positive favours lower risk.
+ * The index fund an active fund has to have beaten: the cheap alternative that
+ * was actually available. `indexReturns` is empty in the feed, so the bar is
+ * the median return of the trackers on that index in the dataset.
  *
- * Note this mostly affects *cross-category* comparison: every small-cap fund is
- * 'Very High', so within that peer group the tilt is uniform and cancels out of
- * the ranking. That is the intended behaviour.
+ * ponytail: a hand-kept map, and thin — one to three trackers have 5Y history
+ * on each of these indices. Swap for the scheme's own benchmark return once
+ * index data is ingested.
  */
-const RISK_TILT: Record<RiskLevel, number> = {
-  Low: 1,
-  Moderate: 0.5,
-  High: -0.5,
-  'Very High': -1,
+const INDEX_FOR_GROUP: Record<string, string> = {
+  'Large Cap': 'NIFTY 100',
+  'Mid Cap': 'NIFTY MIDCAP 150',
+  'Small Cap': 'NIFTY SMALLCAP 250',
+  'Flexi Cap': 'NIFTY 500',
+  'Multi Cap': 'NIFTY 500',
+  ELSS: 'NIFTY 500',
+  'Value Oriented': 'NIFTY 500',
+  'Large & MidCap': 'NIFTY LARGE MIDCAP 250',
+  'Financial sector': 'NIFTY BANK',
+  'Technology sector': 'NIFTY IT',
+  'Healthcare sector': 'NIFTY PHARMA',
 };
-
-export type MetricKey =
-  | 'sixMonth'
-  | 'oneYear'
-  | 'threeYear'
-  | 'fiveYear'
-  | 'expenseRatio'
-  | 'sharpeRatio'
-  | 'sortinoRatio'
-  | 'alpha'
-  | 'informationRatio'
-  | 'categoryOutperformance'
-  | 'consistency';
-
-interface MetricDef {
-  key: MetricKey;
-  label: string;
-  /** Returns null when the fund has no usable value for this metric. */
-  extract: (fund: MutualFund) => number | null;
-  /** True when a lower raw value is the better outcome. */
-  lowerIsBetter?: boolean;
-  weightOf: (weights: ScoringWeights) => number;
-}
 
 const mean = (values: number[]): number =>
   values.reduce((sum, v) => sum + v, 0) / values.length;
 
-const stdDev = (values: number[]): number => {
-  if (values.length < 2) return 0;
-  const avg = mean(values);
-  return Math.sqrt(mean(values.map((v) => (v - avg) ** 2)));
+const medianOfSorted = (sorted: number[]): number => {
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 };
 
 /**
@@ -165,126 +240,84 @@ const stdDev = (values: number[]): number => {
 const usable = (value: NumericLike): number | null => toNumber(value);
 
 /**
- * Average excess return over the fund's own category, across whichever of
- * 1Y/3Y/5Y have both sides populated.
+ * Annualised return over the earlier part of a longer window: given a 5Y and a
+ * 3Y CAGR measured to the same date, the return over years 4-5 back.
  */
-const categoryExcess = (fund: MutualFund): number | null => {
-  const pairs: Array<[number | null | undefined, number | null | undefined]> = [
-    [fund.returns.oneYear, fund.categoryReturns.cat1y],
-    [fund.returns.threeYear, fund.categoryReturns.cat3y],
-    [fund.returns.fiveYear, fund.categoryReturns.cat5y],
-  ];
+const annualisedBetween = (
+  longReturn: number | null,
+  longYears: number,
+  shortReturn: number | null,
+  shortYears: number,
+): number | null => {
+  if (longReturn == null || shortReturn == null) return null;
+  const long = (1 + longReturn / 100) ** longYears;
+  const short = (1 + shortReturn / 100) ** shortYears;
+  if (!(long > 0) || !(short > 0)) return null;
+  return ((long / short) ** (1 / (longYears - shortYears)) - 1) * 100;
+};
 
-  const excesses = pairs
-    .map(([fundReturn, catReturn]) => {
-      const f = usable(fundReturn);
-      const c = usable(catReturn);
-      return f == null || c == null ? null : f - c;
-    })
-    .filter((v): v is number => v != null);
+/** Raw values a peer distribution is kept for. */
+type SignalKey =
+  | 'oneYear'
+  | 'threeYear'
+  | 'fiveYear'
+  | 'middle'
+  | 'early'
+  | 'cost'
+  | 'volatility'
+  | 'yield';
 
-  return excesses.length > 0 ? mean(excesses) : null;
+const signalsOf = (fund: MutualFund): Partial<Record<SignalKey, number>> => {
+  const oneYear = usable(fund.returns.oneYear);
+  const threeYear = usable(fund.returns.threeYear);
+  const fiveYear = usable(fund.returns.fiveYear);
+  const ytm = usable(fund.portfolioMetrics.yieldToMaturity);
+
+  const raw: Record<SignalKey, number | null> = {
+    oneYear,
+    threeYear,
+    fiveYear,
+    middle: annualisedBetween(threeYear, 3, oneYear, 1),
+    early: annualisedBetween(fiveYear, 5, threeYear, 3),
+    cost: usable(fund.expenseRatio),
+    volatility: usable(fund.ratios.standardDeviation),
+    // The feed mixes fractions (0.07) in with percentages (6.5) for this field.
+    // A yield under 1% is not a real debt-fund yield, so it is read as missing.
+    yield: ytm != null && ytm >= 1 ? ytm : null,
+  };
+
+  const signals: Partial<Record<SignalKey, number>> = {};
+  for (const [key, value] of Object.entries(raw) as Array<[SignalKey, number | null]>) {
+    if (value != null) signals[key] = value;
+  }
+  return signals;
 };
 
 /**
- * Rank stability across horizons. We return the *negative* standard deviation
- * of the fund's category ranks so that higher is better, consistent with every
- * other metric.
- *
- * This deliberately measures stability, not level — a fund parked at rank 200
- * every year scores well here. The returns terms are what capture level; this
- * term exists to stop a single hot year from carrying a fund to the top.
+ * The three non-overlapping periods behind the consistency signal. They come
+ * from the 1Y/3Y/5Y CAGRs the feed already carries, so no NAV history is
+ * needed, and they are close to independent of each other (rank correlations
+ * of -0.08 to +0.12 among active diversified equity funds) — which is the point:
+ * three readings rather than one number counted three times.
  */
-const rankConsistency = (fund: MutualFund): number | null => {
-  const ranks = [fund.rankings.rank1y, fund.rankings.rank3y, fund.rankings.rank5y]
-    .map(usable)
-    .filter((v): v is number => v != null);
-
-  return ranks.length >= 2 ? -stdDev(ranks) : null;
-};
-
-const METRICS: MetricDef[] = [
-  {
-    key: 'sixMonth',
-    label: '6M return',
-    extract: (f) => usable(f.returns.sixMonth),
-    weightOf: (w) => w.returns.sixMonth,
-  },
-  {
-    key: 'oneYear',
-    label: '1Y return',
-    extract: (f) => usable(f.returns.oneYear),
-    weightOf: (w) => w.returns.oneYear,
-  },
-  {
-    key: 'threeYear',
-    label: '3Y return',
-    extract: (f) => usable(f.returns.threeYear),
-    weightOf: (w) => w.returns.threeYear,
-  },
-  {
-    key: 'fiveYear',
-    label: '5Y return',
-    extract: (f) => usable(f.returns.fiveYear),
-    weightOf: (w) => w.returns.fiveYear,
-  },
-  {
-    key: 'expenseRatio',
-    label: 'Expense ratio',
-    extract: (f) => usable(f.expenseRatio),
-    lowerIsBetter: true,
-    weightOf: (w) => w.expenseRatio,
-  },
-  {
-    key: 'sharpeRatio',
-    label: 'Sharpe ratio',
-    extract: (f) => usable(f.ratios.sharpeRatio),
-    weightOf: (w) => w.sharpeRatio,
-  },
-  {
-    key: 'sortinoRatio',
-    label: 'Sortino ratio',
-    extract: (f) => usable(f.ratios.sortinoRatio),
-    weightOf: (w) => w.sortinoRatio,
-  },
-  {
-    key: 'alpha',
-    label: 'Alpha',
-    extract: (f) => usable(f.ratios.alpha),
-    weightOf: (w) => w.alpha,
-  },
-  {
-    key: 'informationRatio',
-    label: 'Information ratio',
-    extract: (f) => usable(f.ratios.informationRatio),
-    weightOf: (w) => w.informationRatio,
-  },
-  {
-    key: 'categoryOutperformance',
-    label: 'Beat category',
-    extract: categoryExcess,
-    weightOf: (w) => w.categoryOutperformance,
-  },
-  {
-    key: 'consistency',
-    label: 'Rank consistency',
-    extract: rankConsistency,
-    weightOf: (w) => w.consistency,
-  },
+const PERIODS: Array<{ key: SignalKey; label: string }> = [
+  { key: 'oneYear', label: 'Last year' },
+  { key: 'middle', label: 'Years 2-3 back' },
+  { key: 'early', label: 'Years 4-5 back' },
 ];
 
-export const METRIC_LABELS: Record<MetricKey, string> = METRICS.reduce(
-  (acc, metric) => {
-    acc[metric.key] = metric.label;
-    return acc;
-  },
-  {} as Record<MetricKey, string>,
-);
+export interface PeriodStanding {
+  label: string;
+  /** Annualised return over the period, in percent. */
+  annualisedReturn: number;
+  /** Percentile of that return within the peer group, 0-100. */
+  percentile: number;
+}
 
 export { peerGroupKey };
 
-/** Sorted ascending values per metric, per peer group. */
-type PeerDistributions = Map<string, Partial<Record<MetricKey, number[]>>>;
+/** Sorted ascending values per signal, per peer group. */
+type PeerDistributions = Map<string, Partial<Record<SignalKey, number[]>>>;
 
 export interface ScoringContext {
   weights: ScoringWeights;
@@ -294,19 +327,14 @@ export interface ScoringContext {
 }
 
 /**
- * Neutral percentile. A metric we cannot measure is assumed average rather than
+ * Neutral percentile. A signal we cannot measure is assumed average rather than
  * ignored — see the coverage discussion on `scoreFund`.
  */
 const NEUTRAL_PERCENTILE = 50;
 
 /**
- * Minimum share of total weight a fund must have data for before it appears in
- * a curated ranking (dashboard tiles, shortlists, "top N" lists).
- *
- * Shrinkage alone already stops thin funds from topping a list, but a brand-new
- * scheme with nothing but an expense ratio has no meaningful ranking at all, and
- * showing it a score implies otherwise. It stays visible in the explorer, which
- * is a browse surface, not a recommendation surface.
+ * Minimum share of total weight a fund must have data for before it is given a
+ * score at all.
  */
 export const MIN_RANKING_COVERAGE = 0.4;
 
@@ -318,17 +346,22 @@ const MIN_MEANINGFUL_PEER_COUNT = 5;
 
 export interface ScoreBreakdown {
   /**
-   * The ranking number, 0-100. Coverage-shrunk and risk-tilted.
+   * The ranking number, 0-100, or null when the fund cannot be measured.
+   *
+   * Null rather than a number near 50: a neutral-looking score sorted
+   * unmeasured funds above measured ones that had earned a low score, and read
+   * as "average" when the honest statement is "unknown".
    */
-  score: number;
+  score: number | null;
   /**
-   * Score over the metrics that actually had data, before shrinkage and before
-   * the risk tilt. This is "how good does it look on what we can see" — useful
-   * to display, dangerous to rank on.
+   * Score over the signals that actually had data, before shrinkage. Useful for
+   * comparing two funds in one peer group; dangerous to rank on.
    */
   measuredScore: number;
-  /** Per-metric percentile within peer group. Missing metrics are absent. */
+  /** Per-signal percentile within peer group. Missing signals are absent. */
   percentiles: Partial<Record<MetricKey, number>>;
+  /** Standing in each non-overlapping period, most recent first. */
+  periods: PeriodStanding[];
   /** Fraction of total weight that had data behind it (0-1). */
   coverage: number;
   /**
@@ -336,20 +369,21 @@ export interface ScoreBreakdown {
    * (0-1). Combines coverage with peer-group size.
    */
   confidence: number;
-  /** Whether this fund has enough data to belong in a curated ranking. */
+  /** Whether there is enough data to measure the fund against its peers. */
   hasSufficientData: boolean;
+  /**
+   * Why the fund is kept out of curated rankings, one sentence each. Empty
+   * means it passed every gate. A fund can be measurable and still excluded —
+   * too small, too costly, too young — and it keeps its score when it is.
+   */
+  exclusions: string[];
   /** How much history the fund has, and where that figure came from. */
   trackRecord: TrackRecord;
-  /** Tracker, fund-of-funds or active — decides the peer group and the metrics. */
+  /** Tracker, fund-of-funds or active — decides the peer group. */
   kind: FundKind;
   peerGroup: string;
   peerCount: number;
 }
-
-const medianOfSorted = (sorted: number[]): number => {
-  const mid = sorted.length >> 1;
-  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-};
 
 /** Index of the first element >= value in a sorted ascending array. */
 const lowerBound = (sorted: number[], value: number): number => {
@@ -409,11 +443,8 @@ export const buildScoringContext = (
       distributions.set(key, group);
     }
 
-    for (const metric of METRICS) {
-      const value = metric.extract(fund);
-      if (value == null) continue;
-      const bucket = group[metric.key] ?? (group[metric.key] = []);
-      bucket.push(value);
+    for (const [signal, value] of Object.entries(signalsOf(fund)) as Array<[SignalKey, number]>) {
+      (group[signal] ??= []).push(value);
     }
   }
 
@@ -426,60 +457,74 @@ export const buildScoringContext = (
   return { weights, distributions, peerCounts };
 };
 
+const formatCrore = (value: number): string => `₹${Math.round(value).toLocaleString('en-IN')} cr`;
+
 /**
  * Score a single fund against a prebuilt context.
  *
  * Missing data and coverage
  * -------------------------
  * Renormalising purely over available weight — scoring a fund only on what it
- * has — sounds fair but creates a perverse incentive: a brand-new passive
- * fund-of-fund with no return history and a 0.06% expense ratio would score in
- * the high 90s off a single metric, outranking a fund with a decade of
- * top-quartile results. Less data produced a *better* score, because the metrics
- * that would have dragged it down simply were not counted.
- *
- * So an unmeasurable metric is treated as **average**, not absent: the score is
- * shrunk toward the neutral 50 in proportion to how little is known. Concretely
+ * has — rewards having less data, because the signals that would have dragged
+ * it down are not counted. So an unmeasurable signal is treated as **average**:
  *
  *     score = measuredScore * confidence + 50 * (1 - confidence)
  *
- * which is equivalent to imputing the neutral percentile for every metric with
- * no data. A fund with full coverage is unaffected. A fund with 10% coverage
- * lands near 50 no matter how good that 10% looks — which is the honest answer,
- * since we have almost no evidence either way.
- *
  * Confidence also accounts for peer-group size, because "top third of three
- * funds" is not information.
+ * funds" is not information. Below MIN_RANKING_COVERAGE there is no score.
  */
 export const scoreFund = (fund: MutualFund, context: ScoringContext): ScoreBreakdown => {
   const { distributions, peerCounts } = context;
   const kind = fundKindOf(fund);
-  const weights: ScoringWeights =
-    kind === 'tracker'
-      ? { ...TRACKER_WEIGHTS, riskAdjustment: context.weights.riskAdjustment }
-      : context.weights;
+  const rules = PROFILE_RULES[profileOf(fund, kind)];
+  const weights: MetricWeights = rules.weights ?? context.weights;
   const key = peerGroupKey(fund);
   const group = distributions.get(key) ?? {};
   const peerCount = peerCounts.get(key) ?? 0;
+  const signals = signalsOf(fund);
+
+  const percentileOf = (signal: SignalKey): number | null => {
+    const value = signals[signal];
+    const distribution = group[signal];
+    return value == null || !distribution?.length ? null : percentileRank(distribution, value);
+  };
+  /** For signals where a lower raw value is the better outcome. */
+  const inverted = (signal: SignalKey): number | null => {
+    const percentile = percentileOf(signal);
+    return percentile == null ? null : 100 - percentile;
+  };
+
+  const periods: PeriodStanding[] = PERIODS.flatMap(({ key: signal, label }) => {
+    const percentile = percentileOf(signal);
+    return percentile == null
+      ? []
+      : [{ label, annualisedReturn: signals[signal] as number, percentile }];
+  });
+
+  const measured: Record<MetricKey, number | null> = {
+    consistency: periods.length > 0 ? mean(periods.map((p) => p.percentile)) : null,
+    cost: inverted('cost'),
+    volatility: inverted('volatility'),
+    tracking3y: percentileOf('threeYear'),
+    tracking1y: percentileOf('oneYear'),
+  };
 
   const percentiles: Partial<Record<MetricKey, number>> = {};
   let weightedSum = 0;
   let usedWeight = 0;
   let totalWeight = 0;
 
-  for (const metric of METRICS) {
-    const weight = metric.weightOf(weights);
+  for (const [metric, rawWeight] of Object.entries(weights) as Array<[MetricKey, NumericLike]>) {
+    // Weights can come from a stored config, so they get the same suspicion as
+    // feed values. An unknown key is skipped rather than trusted.
+    const weight = toNumber(rawWeight) ?? 0;
+    if (!(weight > 0) || !(metric in measured)) continue;
     totalWeight += weight;
-    if (weight === 0) continue;
 
-    const value = metric.extract(fund);
-    const distribution = group[metric.key];
-    if (value == null || !distribution || distribution.length === 0) continue;
+    const percentile = measured[metric];
+    if (percentile == null) continue;
 
-    const raw = percentileRank(distribution, value);
-    const percentile = metric.lowerIsBetter ? 100 - raw : raw;
-
-    percentiles[metric.key] = percentile;
+    percentiles[metric] = percentile;
     weightedSum += percentile * weight;
     usedWeight += weight;
   }
@@ -491,37 +536,137 @@ export const scoreFund = (fund: MutualFund, context: ScoringContext): ScoreBreak
   // scale confidence down proportionally rather than cutting off sharply.
   const peerConfidence = Math.min(1, peerCount / MIN_MEANINGFUL_PEER_COUNT);
   const confidence = coverage * peerConfidence;
-
-  const track = trackRecordOf(fund);
-
-  // A tracker is only rankable when we know what it tracks and its return says
-  // it really is tracking it.
-  let comparable = true;
-  if (kind === 'tracker') {
-    const oneYear = usable(fund.returns.oneYear);
-    const peers = group.oneYear;
-    comparable =
-      trackerGroupOf(fund) != null &&
-      oneYear != null &&
-      peers != null &&
-      Math.abs(oneYear - medianOfSorted(peers)) <= TRACKER_MAX_GAP_FROM_PEERS;
-  }
-
   const shrunk = measuredScore * confidence + NEUTRAL_PERCENTILE * (1 - confidence);
 
-  const tilt = RISK_TILT[fund.riskMetrics.risk ?? 'Moderate'] ?? 0;
-  const score = shrunk * (1 + weights.riskAdjustment * tilt);
+  const track = trackRecordOf(fund);
+  const exclusions: string[] = [];
+
+  // --- Can it be measured at all? -------------------------------------------
+
+  // A tracker is only comparable when we know what it tracks and its return
+  // says it really is tracking it.
+  let comparable = true;
+  if (kind === 'tracker') {
+    const oneYear = signals.oneYear;
+    const peers = group.oneYear;
+    if (trackerGroupOf(fund) == null) {
+      comparable = false;
+      exclusions.push(
+        'Its benchmark is not published, so it cannot be compared with funds on the same index',
+      );
+    } else if (oneYear != null && peers?.length) {
+      const gap = oneYear - medianOfSorted(peers);
+      if (Math.abs(gap) > TRACKER_MAX_GAP_FROM_PEERS) {
+        comparable = false;
+        exclusions.push(
+          `1Y return is ${Math.abs(gap).toFixed(1)} points ${gap > 0 ? 'above' : 'below'} the other ${key} funds, so it is not tracking that index or is mislabelled`,
+        );
+      }
+    } else {
+      comparable = false;
+    }
+  }
+
+  const history = longestReturnHorizonYears(fund);
+  if (track.isNew) {
+    exclusions.push('Under 1 year of history');
+  } else if (history < rules.minHistoryYears) {
+    exclusions.push(
+      `Under ${rules.minHistoryYears} year${rules.minHistoryYears === 1 ? '' : 's'} of return history`,
+    );
+  }
+
+  if (coverage < MIN_RANKING_COVERAGE) {
+    exclusions.push(`Only ${Math.round(coverage * 100)}% of the scored data is published for it`);
+  }
+
+  const minPeers = isSectorBet(fund) && kind === 'active' ? MIN_SECTOR_PEERS : rules.minPeers;
+  if (peerCount < minPeers) {
+    exclusions.push(
+      peerCount <= 1
+        ? 'No comparable fund in the dataset'
+        : `Only ${peerCount} comparable funds (${key}), too few for a rank to mean much`,
+    );
+  }
+
+  const hasSufficientData =
+    coverage >= MIN_RANKING_COVERAGE && peerCount >= 2 && !track.isNew && comparable;
+
+  // --- Does it belong in a curated list? ------------------------------------
+
+  const sub = subCategoryOf(fund);
+
+  if (kind !== 'tracker' && fund.lockInMonths && sub !== 'ELSS') {
+    exclusions.push(`Locked in for ${fund.lockInMonths} months`);
+  }
+
+  if (sub === 'Credit Risk') {
+    exclusions.push(
+      'Credit-risk funds are not ranked: their return is payment for default risk that trailing numbers do not show',
+    );
+  }
+
+  // Unknown AUM is not a failure; a missing field should not condemn a fund.
+  const aum = usable(fund.aum);
+  if (aum != null && aum < rules.minAumCr) {
+    exclusions.push(`Assets of ${formatCrore(aum)} are under the ${formatCrore(rules.minAumCr)} floor`);
+  }
+
+  if (rules.costGate && measured.cost != null && measured.cost < COSTLIEST_SHARE) {
+    exclusions.push(
+      `Expense ratio of ${(signals.cost as number).toFixed(2)}% is in the costliest quarter of ${key}`,
+    );
+  }
+
+  if (
+    rules.laggardGate &&
+    periods.length === PERIODS.length &&
+    periods.every((p) => p.percentile < NEUTRAL_PERCENTILE)
+  ) {
+    exclusions.push(`Below the ${key} median in each of the last three periods`);
+  }
+
+  // Did active management pay for itself? Compared at the longest horizon the
+  // index funds have, so a young set of trackers does not disable the gate.
+  const index = kind === 'active' ? INDEX_FOR_GROUP[key] : undefined;
+  if (index) {
+    const trackers = distributions.get(indexGroupKey(index));
+    for (const [signal, label] of [
+      ['fiveYear', '5Y'],
+      ['threeYear', '3Y'],
+    ] as const) {
+      const own = signals[signal];
+      const peers = trackers?.[signal];
+      if (own == null || !peers?.length) continue;
+
+      const bar = medianOfSorted(peers);
+      if (own < bar) {
+        exclusions.push(
+          `${label} return of ${own.toFixed(1)}% trails the ${index} index funds (${bar.toFixed(1)}%)`,
+        );
+      }
+      break;
+    }
+  }
+
+  if (rules.yieldGate && signals.yield != null && group.yield?.length) {
+    const median = medianOfSorted(group.yield);
+    if (signals.yield > median + MAX_YIELD_OVER_PEERS) {
+      exclusions.push(
+        `Yield of ${signals.yield.toFixed(2)}% is well above the ${key} median of ${median.toFixed(2)}%, which is extra credit or duration risk`,
+      );
+    }
+  }
 
   return {
-    score: Math.round(Math.max(0, Math.min(100, score)) * 100) / 100,
+    score: hasSufficientData ? Math.round(Math.max(0, Math.min(100, shrunk)) * 100) / 100 : null,
     measuredScore: Math.round(measuredScore * 100) / 100,
     percentiles,
+    periods,
     coverage,
     confidence,
-    // Track record is an independent gate: a fund can have decent coverage on
-    // short-horizon metrics and still be too young to judge.
-    hasSufficientData:
-      coverage >= MIN_RANKING_COVERAGE && peerCount >= 2 && !track.isNew && comparable,
+    hasSufficientData,
+    exclusions,
     trackRecord: track,
     kind,
     peerGroup: key,
@@ -538,23 +683,35 @@ export const calculateFundScore = (
   fund: MutualFund,
   universe: MutualFund[],
   weights: ScoringWeights = defaultWeights,
-): number => scoreFund(fund, buildScoringContext(universe, weights)).score;
+): number | null => scoreFund(fund, buildScoringContext(universe, weights)).score;
 
 export type ScoredFund = MutualFund & {
-  score: number;
+  score: number | null;
   rank: number;
   breakdown: ScoreBreakdown;
 };
 
 export interface RankOptions {
   /**
-   * Include funds below MIN_RANKING_COVERAGE. Default false, because a fund with
-   * only an expense ratio has no meaningful ranking and showing it one implies
-   * otherwise. Set true for browse surfaces like the explorer, where hiding
-   * funds outright would be more confusing than flagging them.
+   * Include funds that failed a gate or cannot be measured. Default false,
+   * because a curated list is exactly the funds that passed. Set true for
+   * browse surfaces like the explorer, where hiding a fund the user searched
+   * for would be more confusing than showing why it is not ranked.
    */
   includeInsufficientData?: boolean;
 }
+
+const orInfinity = (value: NumericLike): number => toNumber(value) ?? Infinity;
+
+/**
+ * Best first. Ties go to the cheaper fund, then the larger one, then the name
+ * so the order is deterministic. Unscored funds sort last.
+ */
+const byRank = (a: ScoredFund, b: ScoredFund): number =>
+  (b.score ?? -1) - (a.score ?? -1) ||
+  orInfinity(a.expenseRatio) - orInfinity(b.expenseRatio) ||
+  (toNumber(b.aum) ?? 0) - (toNumber(a.aum) ?? 0) ||
+  a.schemeName.localeCompare(b.schemeName);
 
 export const rankFundsWithContext = (
   funds: MutualFund[],
@@ -566,8 +723,8 @@ export const rankFundsWithContext = (
       const breakdown = scoreFund(fund, context);
       return { ...fund, score: breakdown.score, breakdown, rank: 0 };
     })
-    .filter((fund) => options.includeInsufficientData || fund.breakdown.hasSufficientData)
-    .sort((a, b) => b.score - a.score || a.schemeName.localeCompare(b.schemeName))
+    .filter((fund) => options.includeInsufficientData || fund.breakdown.exclusions.length === 0)
+    .sort(byRank)
     .map((fund, index) => ({ ...fund, rank: index + 1 }));
 
 /**
@@ -584,6 +741,15 @@ export const rankFunds = (
 ): ScoredFund[] =>
   rankFundsWithContext(funds, buildScoringContext(universe, weights), options);
 
+/**
+ * A score is a position inside one peer group, so a list that mixes groups is
+ * a list of "best at what it does". That is fine for diversified funds and
+ * wrong for sector and thematic ones, where it would read as an endorsement of
+ * the sector. They stay out of every cross-category list.
+ */
+export const acrossCategories = (funds: MutualFund[]): MutualFund[] =>
+  funds.filter((fund) => !isSectorBet(fund));
+
 export const getTopFundsByCategory = (
   funds: MutualFund[],
   category: MutualFund['category'],
@@ -591,11 +757,16 @@ export const getTopFundsByCategory = (
   weights: ScoringWeights = defaultWeights,
 ): ScoredFund[] => {
   const context = buildScoringContext(funds, weights);
-  const categoryFunds = funds.filter((fund) => fund.category === category);
+  const categoryFunds = acrossCategories(funds).filter((fund) => fund.category === category);
   return rankFundsWithContext(categoryFunds, context).slice(0, limit);
 };
 
-/** Risk buckets a user with a given tolerance is willing to hold. */
+/**
+ * Risk buckets a user with a given tolerance is willing to hold. Risk is a
+ * filter here and nowhere a multiplier: the score used to be tilted ±10% by
+ * riskometer bucket, which capped every equity fund near 85 and filled the top
+ * of any universe-wide list with debt funds.
+ */
 const ALLOWED_RISK: Record<RiskLevel, RiskLevel[]> = {
   Low: ['Low'],
   Moderate: ['Low', 'Moderate'],
@@ -619,7 +790,7 @@ export const shortlistFunds = (
   const context = buildScoringContext(funds, weights);
   const allowed = new Set(ALLOWED_RISK[riskTolerance] ?? ALLOWED_RISK['Very High']);
 
-  const eligible = funds.filter((fund) => {
+  const eligible = acrossCategories(funds).filter((fund) => {
     const risk = fund.riskMetrics.risk;
     // Funds with no riskometer reading are kept only for the widest tolerance.
     if (!risk) return riskTolerance === 'Very High';
@@ -637,21 +808,20 @@ export const shortlistFunds = (
  * liquid fund than in a small-cap fund.
  */
 export const describeStrengths = (fund: ScoredFund, limit = 3): string => {
-  if (!fund.breakdown.hasSufficientData) {
-    return `Too little data to judge — only ${Math.round(fund.breakdown.coverage * 100)}% of the scored metrics are available`;
-  }
+  const { exclusions, percentiles, peerGroup } = fund.breakdown;
+  if (exclusions.length > 0) return `Not shortlisted: ${exclusions[0]}`;
 
-  const strengths = Object.entries(fund.breakdown.percentiles)
+  const strengths = Object.entries(percentiles)
     .filter(([, percentile]) => percentile >= 75)
     .sort(([, a], [, b]) => b - a)
     .slice(0, limit)
     .map(([key, percentile]) => {
       const label = METRIC_LABELS[key as MetricKey];
-      return `${label} in the top ${Math.max(1, Math.round(100 - percentile))}% of ${fund.breakdown.peerGroup}`;
+      return `${label} in the top ${Math.max(1, Math.round(100 - percentile))}% of ${peerGroup}`;
     });
 
   if (strengths.length === 0) {
-    return `Middle of the pack across ${fund.breakdown.peerGroup} on every tracked metric`;
+    return `Middle of the pack across ${peerGroup} on every tracked signal`;
   }
 
   return strengths.join('; ');

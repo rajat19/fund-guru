@@ -47,14 +47,13 @@ import { trackRecordOf } from '@/utils/trackRecord';
  * verdict per fund would be wrong in one direction or the other every time,
  * which is why MF holdings and SIPs are evaluated separately here.
  *
- * **2. Peer standing is measured without the risk tilt.**
- * The app's headline peer score multiplies by a risk factor, which is right for
- * shortlisting across the universe and wrong here: it would mark every small-cap
- * holding down 10% and every liquid-fund holding up 10%, so a user's equity funds
- * would look like laggards purely for being equity — an exposure they chose on
- * purpose. So verdicts use `measuredScore`, the untilted weighted percentile
- * within the fund's own peer group. Within a peer group the tilt is uniform
- * anyway, so comparing a fund to its own peers is unaffected.
+ * **2. Peer standing is the measured score, not the shortlist.**
+ * Verdicts use `measuredScore`: the weighted percentile within the fund's own
+ * peer group, before it is shrunk toward neutral for missing data. A holding
+ * that fails a screening gate — too small, too costly, too young for a curated
+ * list — is still judged on that standing, because "would not be shortlisted
+ * today" is not the same question as "worth paying tax and exit load to leave".
+ * Only the alternatives offered have to pass the gates.
  *
  * **3. Nothing is judged that cannot be judged.**
  * A fund with too little data, a holding with no purchase date, an unmatched row —
@@ -178,7 +177,7 @@ export interface SwitchCost {
 /** A higher-ranked fund in the same peer group. */
 export interface BetterPeer {
   fund: MutualFund;
-  /** Peer standing of the alternative, on the same untilted scale. */
+  /** Peer standing of the alternative, on the same scale. */
   standing: number;
   standingGap: number;
   /** Annualised return advantage over the holding, in points. Null if unknown. */
@@ -214,7 +213,7 @@ export interface EvaluatedHolding {
   fund: MutualFund | null;
   breakdown: ScoreBreakdown | null;
   /**
-   * Untilted weighted percentile within the fund's own peer group. The number
+   * Weighted percentile within the fund's own peer group, before shrinkage. The number
    * every verdict here is based on. Null when the fund could not be resolved.
    */
   standing: number | null;
@@ -830,7 +829,7 @@ const holdingSignals = (
   }
 
   const ter = toNumber(fund.expenseRatio);
-  const terPercentile = breakdown.percentiles.expenseRatio;
+  const terPercentile = breakdown.percentiles.cost;
   if (ter != null && terPercentile != null && terPercentile < 25) {
     const annual = evaluated.currentValue != null ? evaluated.currentValue * (ter / 100) : null;
     signals.push({
@@ -1439,7 +1438,7 @@ export const evaluatePortfolio = (input: EvaluationInput): PortfolioEvaluation =
     draft.breakEvenYears = breakEvenYearsFor(draft.switchCost, draft.betterPeer);
   }
 
-  /* --- Ranking, on untilted peer standing ------------------------------- */
+  /* --- Ranking, on peer standing ----------------------------------------- */
 
   const ranked = [...drafts]
     .filter((draft) => draft.standing != null)

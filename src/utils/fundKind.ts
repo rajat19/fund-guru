@@ -67,6 +67,9 @@ export const trackedIndex = (fund: MutualFund): string | null => {
   return name || null;
 };
 
+/** Peer group of the trackers on `index`, as `trackedIndex` spells it. */
+export const indexGroupKey = (index: string): string => `${index} index`;
+
 const maturityYearOf = (fund: MutualFund): string | null => {
   const years = (fund.schemeName ?? '').match(/\b20[2-9]\d\b/g);
   return years ? years[years.length - 1] : null;
@@ -84,8 +87,12 @@ export const trackerGroupOf = (fund: MutualFund): string | null => {
     return year ? `${TARGET_MATURITY} ${year}` : null;
   }
   const index = trackedIndex(fund);
-  return index ? `${index} index` : null;
+  return index ? indexGroupKey(index) : null;
 };
+
+/** Sub-categories that are a bet on one part of the market rather than a fund style. */
+export const isSectorBet = (fund: MutualFund): boolean =>
+  ['Sectoral', 'Thematic'].includes(subCategoryOf(fund));
 
 /** Sector buckets in the feed that say nothing about what the fund invests in. */
 const NON_SECTORS = new Set(['Others', 'Unspecified', 'Diversified']);

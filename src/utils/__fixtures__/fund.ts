@@ -92,3 +92,28 @@ export const makePeerGroup = (
     assign(fund, value);
     return fund;
   });
+
+/**
+ * 1Y/3Y/5Y returns that put the given annualised return into each of the three
+ * non-overlapping periods the scoring engine reads back out of them: the last
+ * year, years 2-3 back, and years 4-5 back.
+ *
+ * Tests need this because a fund that trails its peers in all three periods is
+ * screened out as a persistent laggard. In a small fixture ordered by one
+ * number that is the weakest fund every time, so a fixture meant to clear the
+ * gates has to be ahead somewhere.
+ */
+export const returnsFromPeriods = (
+  recent: number,
+  middle: number,
+  early: number,
+): { oneYear: number; threeYear: number; fiveYear: number } => {
+  const growth = (percent: number, years: number) => (1 + percent / 100) ** years;
+  const threeYearGrowth = growth(recent, 1) * growth(middle, 2);
+  const fiveYearGrowth = threeYearGrowth * growth(early, 2);
+  return {
+    oneYear: recent,
+    threeYear: (threeYearGrowth ** (1 / 3) - 1) * 100,
+    fiveYear: (fiveYearGrowth ** (1 / 5) - 1) * 100,
+  };
+};

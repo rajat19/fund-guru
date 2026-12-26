@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildPortfolio, DEFAULT_DIVERSIFICATION } from '@/utils/investmentBuilder';
 import { buildScoringContext, defaultWeights } from '@/utils/scoringEngine';
 import { buildHoldingsIndex } from '@/utils/overlap';
-import { makeFund } from '@/utils/__fixtures__/fund';
+import { makeFund, returnsFromPeriods } from '@/utils/__fixtures__/fund';
 import { MutualFund } from '@/types/mutualFund';
 
 let nextSchemeCode = 1000;
@@ -25,7 +25,10 @@ const eligible = (
     expenseRatio: 0.8,
     inceptionDate: '2013-01-01',
     minInvestment: 500,
-    returns: { sixMonth: base / 2, oneYear: base, threeYear: base, fiveYear: base, tenYear: base },
+    // Ranked by `base` overall, but the order is reversed in the earliest
+    // period so that no fund trails its peers in all three and is screened out
+    // as a persistent laggard.
+    returns: { sixMonth: base / 2, tenYear: base, ...returnsFromPeriods(base, base, 30 - base) },
     ratios: {
       sharpeRatio: base / 15,
       sortinoRatio: base / 12,

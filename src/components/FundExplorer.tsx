@@ -140,12 +140,9 @@ export function FundExplorer() {
     const sign = dir === 'desc' ? -1 : 1;
     const column = METRIC_COLUMNS.find((c) => c.field === sort);
     // Peer Score is precomputed against the full universe, so filtering never moves it.
-    // A thin-data score is shrunk toward 50, which would otherwise outrank real
-    // low scores, so it sorts as missing: last, whatever the direction.
-    const peerScore = (fund: MutualFund) => {
-      const breakdown = breakdownOf(fund);
-      return breakdown.hasSufficientData ? breakdown.score : null;
-    };
+    // A fund that cannot be measured has no score, and sorts as missing: last,
+    // whatever the direction.
+    const peerScore = (fund: MutualFund) => breakdownOf(fund).score;
     const key = (fund: MutualFund) =>
       sortValue(column ? column.value(fund) : peerScore(fund), dir);
 
@@ -154,7 +151,7 @@ export function FundExplorer() {
         ? sign * a.schemeName.localeCompare(b.schemeName)
         : // Ties, and missing vs missing (Infinity - Infinity is NaN), fall back
           // to the better Peer Score so the order is deterministic.
-          sign * (key(a) - key(b)) || breakdownOf(b).score - breakdownOf(a).score,
+          sign * (key(a) - key(b)) || (peerScore(b) ?? -1) - (peerScore(a) ?? -1),
     );
   }, [allFunds, sort, dir, breakdownOf]);
 

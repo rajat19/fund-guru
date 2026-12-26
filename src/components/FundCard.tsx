@@ -10,7 +10,7 @@ import { formatPercent, formatRatio, formatReturn, getReturnColor } from '@/util
 import { describeTrackRecord, trackRecordOf } from '@/utils/trackRecord';
 
 interface FundCardProps {
-  fund: MutualFund & { score?: number; rank?: number; breakdown?: ScoreBreakdown };
+  fund: MutualFund & { score?: number | null; rank?: number; breakdown?: ScoreBreakdown };
   onClick?: (fund: MutualFund) => void;
   showScore?: boolean;
 }
@@ -106,7 +106,7 @@ export function FundCard({ fund, showScore = false }: FundCardProps) {
         </div>
 
         {/* Peer score: percentile-weighted position within this fund's own sub-category */}
-        {peerScore != null && (
+        {breakdown && (
           <div className="pt-2 border-t border-border mt-auto space-y-1">
             <div className="flex justify-between items-center">
               <div className="flex items-center gap-1.5">
@@ -115,26 +115,22 @@ export function FundCard({ fund, showScore = false }: FundCardProps) {
               </div>
               <span
                 className={`text-lg font-bold ${
-                  breakdown && !breakdown.hasSufficientData
-                    ? 'text-muted-foreground'
-                    : 'text-primary'
+                  breakdown.exclusions.length > 0 ? 'text-muted-foreground' : 'text-primary'
                 }`}
               >
-                {peerScore.toFixed(1)}
+                {peerScore != null ? peerScore.toFixed(1) : 'Not scored'}
               </span>
             </div>
 
             {/*
-              Without this, a fund scored on one metric is indistinguishable from
-              one scored on eleven — which is exactly how brand-new FoFs ended up
-              looking like top picks.
+              A fund kept out of ranked lists says why, in the first reason the
+              engine gave. Without this a fund that failed a gate is
+              indistinguishable from one that passed.
             */}
-            {breakdown && !breakdown.hasSufficientData && (
-              <div className="flex items-center gap-1.5 text-xs text-amber-600 dark:text-amber-400">
-                <AlertTriangle className="h-3 w-3 shrink-0" />
-                <span>
-                  Limited data — {Math.round(breakdown.coverage * 100)}% of metrics available
-                </span>
+            {breakdown.exclusions.length > 0 && (
+              <div className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
+                <AlertTriangle className="h-3 w-3 shrink-0 mt-0.5" />
+                <span>{breakdown.exclusions[0]}</span>
               </div>
             )}
           </div>

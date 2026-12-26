@@ -550,7 +550,7 @@ export default function Builder() {
                                   <span className="text-primary font-medium">Pinned · </span>
                                 )}
                                 {label.house} · {fund.subCategory} · score{' '}
-                                {fund.score.toFixed(0)}
+                                {fund.score != null ? fund.score.toFixed(0) : 'n/a'}
                                 {fund.minInvestment != null && (
                                   <> · min {formatCurrency(fund.minInvestment)}</>
                                 )}

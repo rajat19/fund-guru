@@ -338,42 +338,25 @@ describe('evaluatePortfolio — ranking', () => {
     expect(byId.get('mf-1')).toBe(3);
   });
 
-  it('ranks on the untilted standing, so a debt fund is not flattered by its risk band', () => {
+  it('does not let the riskometer band move a fund\'s standing', () => {
     /*
-     * The app's headline score multiplies by a risk factor. If ranking used it, a
-     * median liquid fund would outrank a median small-cap fund purely for being
-     * lower risk — an exposure the user chose deliberately.
+     * The score used to be multiplied by a risk factor, which marked every
+     * small-cap holding down and every liquid holding up — an exposure the user
+     * chose deliberately. Risk is a filter now, so relabelling a whole peer
+     * group must change nothing.
      */
-    const debtUniverse = Array.from({ length: 20 }, (_, index) =>
-      makePeer(index, {
-        id: `debt-${index}`,
-        schemeCode: 2000 + index,
-        schemeName: `Debt Peer ${index} Fund Direct Growth`,
-        subCategory: 'Corporate Bond Fund',
-        category: 'Debt',
-        riskMetrics: { risk: 'Low' },
-        portfolioMetrics: { equityPercentage: 0 },
-      }),
-    );
-    const mixed = [...universe, ...debtUniverse];
-    const mixedContext = buildScoringContext(mixed);
+    const lowRisk = universe.map((fund) => ({ ...fund, riskMetrics: { risk: 'Low' as const } }));
 
-    const result = evaluatePortfolio({
-      mf: [
-        holding({ id: 'mf-1', fundId: 'peer-10', currentValue: 10_000 }),
-        holding({ id: 'mf-2', fundId: 'debt-10', currentValue: 10_000 }),
-      ],
-      sips: [],
-      universe: mixed,
-      context: mixedContext,
-      now: NOW,
-    });
+    const standingIn = (funds: MutualFund[]) =>
+      evaluatePortfolio({
+        mf: [holding({ fundId: 'peer-10', currentValue: 10_000 })],
+        sips: [],
+        universe: funds,
+        context: buildScoringContext(funds),
+        now: NOW,
+      }).holdings[0].standing;
 
-    const [equity, debt] = ['mf-1', 'mf-2'].map(
-      (id) => result.holdings.find((h) => h.holding.id === id)!,
-    );
-    // Both are mid-pack in their own sub-category, so both stand the same.
-    expect(equity.standing).toBeCloseTo(debt.standing!, 5);
+    expect(standingIn(lowRisk)).toBe(standingIn(universe));
   });
 });
 
