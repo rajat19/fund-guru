@@ -4,6 +4,7 @@ import {
   type MfHolding,
   type SipHolding,
 } from '@/types/userHoldings';
+import { isPassive } from '@/utils/fundKind';
 import {
   peerGroupKey,
   rankFundsWithContext,
@@ -52,7 +53,7 @@ import { trackRecordOf } from '@/utils/trackRecord';
  * holding down 10% and every liquid-fund holding up 10%, so a user's equity funds
  * would look like laggards purely for being equity — an exposure they chose on
  * purpose. So verdicts use `measuredScore`, the untilted weighted percentile
- * within the fund's own sub-category. Within a sub-category the tilt is uniform
+ * within the fund's own peer group. Within a peer group the tilt is uniform
  * anyway, so comparing a fund to its own peers is unaffected.
  *
  * **3. Nothing is judged that cannot be judged.**
@@ -174,7 +175,7 @@ export interface SwitchCost {
   notes: string[];
 }
 
-/** A higher-ranked fund in the same sub-category. */
+/** A higher-ranked fund in the same peer group. */
 export interface BetterPeer {
   fund: MutualFund;
   /** Peer standing of the alternative, on the same untilted scale. */
@@ -213,7 +214,7 @@ export interface EvaluatedHolding {
   fund: MutualFund | null;
   breakdown: ScoreBreakdown | null;
   /**
-   * Untilted weighted percentile within the fund's own sub-category. The number
+   * Untilted weighted percentile within the fund's own peer group. The number
    * every verdict here is based on. Null when the fund could not be resolved.
    */
   standing: number | null;
@@ -574,7 +575,7 @@ class PeerGroups {
     private context: ScoringContext,
   ) {}
 
-  /** Funds in the same sub-category with enough data to rank, best first. */
+  /** Funds in the same peer group with enough data to rank, best first. */
   ranked(fund: MutualFund): MutualFund[] {
     const key = peerGroupKey(fund);
     const cached = this.cache.get(key);
@@ -588,7 +589,7 @@ class PeerGroups {
 }
 
 /**
- * The best-ranked fund in the same sub-category that beats this holding by a
+ * The best-ranked fund in the same peer group that beats this holding by a
  * material margin.
  *
  * Called `betterPeer`, not "recommendation": it is the answer to "does anything
@@ -655,34 +656,23 @@ const breakEvenYearsFor = (
 };
 
 /**
- * Passive schemes, which must not be judged on peer standing
- * ----------------------------------------------------------
+ * Passive schemes, which are not judged on peer standing
+ * ------------------------------------------------------
  *
  * An index fund is a deliberate decision to take the index return and stop
- * choosing. Scored against active peers it will sit mid-to-low by construction
- * in any period when active managers beat the index, because alpha, Sharpe and
- * information ratio are all measured against exactly the benchmark it is trying
- * to replicate. Reporting "bottom 35% of Large Cap, 41 funds rank higher, worth
- * switching" is not a finding — it is the metric misapplied, and it would push a
- * user out of a defensible strategy on the strength of an arithmetic artefact.
+ * choosing. The scoring engine therefore compares a tracker only with other
+ * funds on the same index, on tracking and cost (see utils/fundKind.ts), so its
+ * standing here means "how well does it deliver the index", not "did it beat
+ * active managers".
  *
- * So peer standing is still *shown* for a passive holding, and never used to
- * justify leaving it. What does apply is cost: two funds tracking one index differ
- * only in expense ratio and tracking difference, and the expense ratio is
- * published. That comparison replaces the peer-standing one.
- *
- * Detection is by name and sub-category, since the feed carries no passive flag.
- * `fund of fund` is included because index FoFs are passive too; deliberately
- * absent is anything about "smart beta" or "factor", which are active choices
- * dressed as rules.
+ * Even so, a low standing among same-index funds is a gap of a few hundredths of
+ * a point a year, which never justifies paying tax and exit load to move. So
+ * standing is still *shown* for a passive holding and never used to justify
+ * leaving it. What does apply is cost: two funds tracking one index differ only
+ * in expense ratio and tracking difference, and the expense ratio is published.
+ * That comparison replaces the peer-standing one.
  */
-const PASSIVE_NAME_FORMS =
-  /\b(index|etf|nifty|sensex|bse\s*\d|nasdaq|s&p)\b/i;
-
-export const isPassive = (fund: MutualFund): boolean =>
-  PASSIVE_NAME_FORMS.test(fund.schemeName ?? '') ||
-  PASSIVE_NAME_FORMS.test(fund.subCategory ?? '') ||
-  /index|etf/i.test(fund.subCategory ?? '');
+export { isPassive };
 
 /**
  * The cheapest scheme tracking the same benchmark, when it is materially cheaper.
@@ -786,7 +776,7 @@ const holdingSignals = (
       kind: 'peer-standing',
       tone: 'neutral',
       message:
-        'Passive fund. Its peer standing is shown for context but is not used to judge it — alpha and Sharpe are measured against the very index it is built to replicate, so it will trail active peers whenever they beat the index.',
+        'Passive fund. Its standing is measured against other funds on the same index, on tracking and cost, and is shown for context — it is not used to suggest leaving the index.',
     });
 
     if (evaluated.cheaperTracker) {
@@ -981,8 +971,8 @@ const holdingVerdict = (
       return {
         verdict: 'keep',
         reason: cheaper
-          ? `An index fund, so where it ranks against active ${breakdown.peerGroup} funds is not the test — it is meant to track, not beat. Cost is the test, and ${schemeNameOf(cheaper.fund)} tracks the same benchmark at ${cheaper.expenseRatio.toFixed(2)}% against this fund's ${(toNumber(fund.expenseRatio) ?? 0).toFixed(2)}%${cheaper.annualSavingRupees != null ? `, about ${formatRupees(cheaper.annualSavingRupees)} a year on this position` : ''}.`
-          : `An index fund, so where it ranks against active ${breakdown.peerGroup} funds is not the test — it is meant to track, not beat. No cheaper scheme tracking the same benchmark was found in the dataset.`,
+          ? `An index fund, so where it ranks is not the test — it is meant to track, not beat. Cost is the test, and ${schemeNameOf(cheaper.fund)} tracks the same benchmark at ${cheaper.expenseRatio.toFixed(2)}% against this fund's ${(toNumber(fund.expenseRatio) ?? 0).toFixed(2)}%${cheaper.annualSavingRupees != null ? `, about ${formatRupees(cheaper.annualSavingRupees)} a year on this position` : ''}.`
+          : `An index fund, so where it ranks is not the test — it is meant to track, not beat. No cheaper scheme tracking the same benchmark was found in the dataset.`,
       };
     }
   }
@@ -1060,7 +1050,7 @@ const holdingVerdict = (
       // Deliberately says "that you do not already hold": findBetterPeer excludes
       // the user's own funds, so the honest claim is about available alternatives,
       // not about the whole sub-category.
-      reason: `Bottom ${Math.round(standing)}% of ${breakdown.peerGroup}, but nothing in the sub-category that you do not already hold ranks ${MATERIAL_STANDING_GAP}+ points higher — switching would trade one mid-pack fund for another.`,
+      reason: `Bottom ${Math.round(standing)}% of ${breakdown.peerGroup}, but nothing there that you do not already hold ranks ${MATERIAL_STANDING_GAP}+ points higher — switching would trade one mid-pack fund for another.`,
     };
   }
 
@@ -1109,7 +1099,7 @@ const sipSignals = (
       kind: 'peer-standing',
       tone: 'neutral',
       message:
-        'Passive fund, so its rank against active peers is context rather than a judgement. Cost is what distinguishes two funds tracking one index.',
+        'Passive fund, so its rank is context rather than a judgement. Cost is what distinguishes two funds tracking one index.',
     });
     if (evaluated.cheaperTracker) {
       signals.push({
@@ -1250,8 +1240,8 @@ const sipVerdict = (
     return {
       verdict: cheaper ? 'review' : 'continue',
       reason: cheaper
-        ? `An index fund, so its rank against active ${breakdown.peerGroup} funds is not the test. Cost is, and ${schemeNameOf(cheaper.fund)} tracks the same benchmark at ${cheaper.expenseRatio.toFixed(2)}% against ${(toNumber(fund.expenseRatio) ?? 0).toFixed(2)}% — worth checking before the next instalment, since redirecting costs nothing.`
-        : `An index fund tracking its benchmark, and no cheaper scheme on the same benchmark was found. Its rank against active ${breakdown.peerGroup} funds is not the relevant test.`,
+        ? `An index fund, so its rank is not the test. Cost is, and ${schemeNameOf(cheaper.fund)} tracks the same benchmark at ${cheaper.expenseRatio.toFixed(2)}% against ${(toNumber(fund.expenseRatio) ?? 0).toFixed(2)}% — worth checking before the next instalment, since redirecting costs nothing.`
+        : `An index fund tracking its benchmark, and no cheaper scheme on the same benchmark was found. Its rank is not the relevant test.`,
     };
   }
 
@@ -1265,7 +1255,7 @@ const sipVerdict = (
   if (standing < WEAK_STANDING) {
     return {
       verdict: 'review',
-      reason: `Bottom ${Math.round(standing)}% of ${breakdown.peerGroup}, but nothing in the sub-category ranks materially higher, so there is nowhere obviously better to point the money.`,
+      reason: `Bottom ${Math.round(standing)}% of ${breakdown.peerGroup}, but nothing there ranks materially higher, so there is nowhere obviously better to point the money.`,
     };
   }
 

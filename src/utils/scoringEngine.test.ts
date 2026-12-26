@@ -532,3 +532,78 @@ describe('calculateFundScore', () => {
     expect(calculateFundScore(funds[1], funds, defaultWeights)).toBe(viaContext);
   });
 });
+
+describe('trackers', () => {
+  /** Same-index trackers: returns differ by hundredths, which is the point. */
+  const tracker = (id: string, overrides: Parameters<typeof makeFund>[0] = {}) =>
+    makeFund({
+      id,
+      schemeName: `${id} Nifty 50 Index Fund Direct Growth`,
+      subCategory: 'Large Cap',
+      benchmarkName: 'NIFTY 50 Total Return Index',
+      expenseRatio: 0.2,
+      returns: { oneYear: 10, threeYear: 12 },
+      ...overrides,
+    });
+
+  const trackers = [
+    tracker('cheap', { expenseRatio: 0.1, returns: { oneYear: 10.1, threeYear: 12.1 } }),
+    tracker('middling'),
+    tracker('dear', { expenseRatio: 0.6, returns: { oneYear: 9.6, threeYear: 11.6 } }),
+  ];
+
+  const activeFunds = [20, 25, 30].map((base) =>
+    makeCoveredFund(`active-${base}`, base, { subCategory: 'Large Cap' }),
+  );
+
+  const universe = [...trackers, ...activeFunds];
+  const context = buildScoringContext(universe);
+
+  it('are ranked against funds on the same index, not against active funds', () => {
+    const breakdown = scoreFund(trackers[0], context);
+
+    expect(breakdown.kind).toBe('tracker');
+    expect(breakdown.peerGroup).toBe('NIFTY 50 index');
+    expect(breakdown.peerCount).toBe(3);
+    // Every active fund returns twice as much; it must not matter.
+    expect(breakdown.measuredScore).toBeGreaterThan(80);
+    expect(scoreFund(activeFunds[0], context).peerCount).toBe(3);
+  });
+
+  it('are scored on tracking and cost only', () => {
+    const breakdown = scoreFund(trackers[1], context);
+    expect(Object.keys(breakdown.percentiles).sort()).toEqual([
+      'expenseRatio',
+      'oneYear',
+      'threeYear',
+    ]);
+
+    // Alpha is distance from the index. A tracker reporting one changes nothing.
+    const withAlpha = trackers.map((fund) =>
+      fund.id === 'dear' ? { ...fund, ratios: { alpha: 9, informationRatio: 9 } } : fund,
+    );
+    const rescored = scoreFund(withAlpha[2], buildScoringContext([...withAlpha, ...activeFunds]));
+    expect(rescored.score).toBe(scoreFund(trackers[2], context).score);
+  });
+
+  it('put the cheaper, closer tracker first', () => {
+    const order = rankFunds(trackers, universe).map((fund) => fund.id);
+    expect(order).toEqual(['cheap', 'middling', 'dear']);
+  });
+
+  it('drop a fund whose return says it is not tracking that index', () => {
+    const stray = tracker('stray', { returns: { oneYear: 14, threeYear: 12 } });
+    const strayContext = buildScoringContext([...universe, stray]);
+
+    expect(scoreFund(stray, strayContext).hasSufficientData).toBe(false);
+    expect(scoreFund(trackers[1], strayContext).hasSufficientData).toBe(true);
+  });
+
+  it('cannot be ranked without knowing the index', () => {
+    const unlabelled = [1, 2, 3].map((n) => tracker(`unlabelled-${n}`, { benchmarkName: null }));
+    const breakdown = scoreFund(unlabelled[0], buildScoringContext(unlabelled));
+
+    expect(breakdown.peerGroup).toBe('Large Cap index (benchmark unknown)');
+    expect(breakdown.hasSufficientData).toBe(false);
+  });
+});

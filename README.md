@@ -1,6 +1,6 @@
 # Fund Guru 📈
 
-A screener for Indian **direct-plan** mutual funds. It ranks funds against their own sub-category on
+A screener for Indian **direct-plan** mutual funds. It ranks funds against their own peer group on
 returns, cost, and risk-adjusted metrics, and shows what tax treatment does to those returns.
 
 > **Not investment advice.** This is a personal screening tool over publicly available data. It is
@@ -14,7 +14,7 @@ returns, cost, and risk-adjusted metrics, and shows what tax treatment does to t
 | Feature | Status | Notes |
 | --- | --- | --- |
 | **Fund Explorer** | ✅ Working | Filter by category, sub-category, fund house, risk, tax bucket, returns, expense ratio, AUM, Sharpe, alpha. Sort on any column. Compare up to 4 funds side by side. |
-| **Peer Score** | ✅ Working | Percentile ranking within sub-category. Weights are admin-configurable. |
+| **Peer Score** | ✅ Working | Percentile ranking within a peer group of comparable funds. Weights are admin-configurable. |
 | **Fund Detail** | ✅ Working | Full metrics, score breakdown with peer count and metric coverage, tax profile, peer funds. |
 | **Tax layer** | ✅ Working | Bucket classification from allocation, holding-period thresholds, approximate post-tax returns. |
 | **Redemption calculator** | ✅ Working | Amount + holding-period slider → value after exit load and capital gains tax. See [below](#redemption-calculator). |
@@ -29,8 +29,8 @@ returns, cost, and risk-adjusted metrics, and shows what tax treatment does to t
 
 ## How the Peer Score works
 
-Every metric is converted to a **percentile within the fund's own peer group** (sub-category, or
-category as a fallback) before being weighted. Three reasons:
+Every metric is converted to a **percentile within the fund's own peer group** before being weighted
+(see [Peer groups](#peer-groups) for what that group is). Three reasons:
 
 1. **Units stop mattering.** A 3Y CAGR in percent, a Sharpe ratio near 1, and an expense ratio in
    percent are not addable quantities. Percentiles are.
@@ -56,6 +56,52 @@ Default weights, deliberately tilted toward long horizons:
 | Rank consistency | 0.05 | Stability of category rank across horizons — the anti-momentum term. |
 | **Total** | **1.00** | |
 | Risk tilt | 0.10 | A multiplier applied *after* the weighted sum, so not part of the total. Gives a ±10% swing between the safest and riskiest riskometer buckets. |
+
+### Peer groups
+
+A percentile only means something among funds doing the same job, and the feed's sub-category is not
+that group. Measured on the September 2026 dataset (1,553 funds):
+
+- **Large Cap** was 78 trackers and 34 active funds, and its ten best scores were ten copies of the
+  Nifty Next 50.
+- **Sectoral** is four unrelated sectors. Which sector a fund sits in explained 72–81% of the variance
+  in its 1Y/3Y/5Y return and about half of its score, so the ranking was a sector-momentum table.
+- **Target Maturity** returns are set by the maturity year (rank correlation −0.85 with 1Y return); the
+  top ten were nine 2027 funds and one 2026 fund.
+
+So `peerGroupKey()` in `src/utils/fundKind.ts` builds the group from what the fund does:
+
+| Fund | Compared with | How it is detected |
+| --- | --- | --- |
+| Index fund, ETF, ETF FoF | Funds on the same index | Name (`isPassive`), grouped by normalised `benchmarkName` |
+| Gold, Silver | The same commodity | Sub-category |
+| Target Maturity | The same maturity year | Year in the scheme name |
+| Sectoral | The same sector | Largest weight in `sectors.equitySectors` |
+| Thematic | The same theme | Keyword table on the scheme name — crude, see Known limitations |
+| Fund of funds (allocation) | Other FoFs filed under the same sub-category | "FoF" in the name, and not a tracker |
+| Locked-in scheme outside ELSS | Other locked-in schemes in the sub-category | `lockInMonths` |
+| Everything else | Active funds in the sub-category | — |
+
+The cost is smaller groups: 182 funds now sit in a group of fewer than five, where the confidence
+shrinkage below pulls them toward 50, and 60 are alone and unranked.
+
+### Trackers are scored on tracking and cost
+
+Alpha, information ratio, Sharpe and "beat the category" all measure distance from the index, which a
+tracker is built to have none of. What separates two funds on one index is how much of the index
+return reaches you and what it costs. Inside a same-index group the return percentile *is* the
+tracking difference — among 24 Nifty 50 funds the 1Y returns span 0.69 points and fall 0.92 points per
+point of expense ratio — so trackers use a fixed weight set in place of the table above:
+
+| Metric | Weight |
+| --- | --- |
+| 3Y return vs same-index funds | 0.40 |
+| 1Y return vs same-index funds | 0.20 |
+| Expense ratio | 0.40 |
+
+A tracker is left out of ranked lists when its benchmark is blank, when it is the only fund on its
+index, or when its 1Y return is more than 1.5 points from the median of the funds on that index — at
+that distance either the benchmark label is wrong or the tracking is.
 
 ### Missing data and confidence
 
@@ -241,7 +287,7 @@ plan, and this knows nothing about your plan.
 
 Every "worth switching" clears two independent tests, not one:
 
-1. A fund in the same sub-category that you **do not already hold** ranks at least 15 percentile
+1. A fund in the same peer group that you **do not already hold** ranks at least 15 percentile
    points higher.
 2. The load plus tax is either negligible (≤1% of the position) or recovered by the return gap within
    two years.
@@ -285,19 +331,19 @@ three months save on today's gain.
 The headline peer score multiplies by a risk factor, which is right for shortlisting across the
 universe and wrong here — it would mark every small-cap holding down 10% and every liquid-fund holding
 up 10%, so your equity funds would look like laggards purely for being equity, an exposure you chose.
-So verdicts use `measuredScore`, the untilted percentile within the fund's own sub-category. Within a
-sub-category the tilt is uniform anyway, so nothing is lost.
+So verdicts use `measuredScore`, the untilted percentile within the fund's own peer group. Within a
+peer group the tilt is uniform anyway, so nothing is lost.
 
 ### Index funds are not judged on peer standing
 
-A tracker scored against active peers trails them whenever active managers beat the index, because
-alpha, Sharpe and information ratio are all measured against the very benchmark it replicates.
-Reporting "bottom 35% of Large Cap, 41 funds rank higher, worth switching" is the metric misapplied,
-and it would push someone out of a defensible strategy on an arithmetic artefact. (This was caught on
-real data — a Nifty 50 index fund was being flagged for exit.)
+A tracker's standing is measured against other funds on the same index, on tracking and cost (see
+[Trackers are scored on tracking and cost](#trackers-are-scored-on-tracking-and-cost)). It used to be
+measured against active peers, which flagged a Nifty 50 index fund for exit as "bottom 35% of Large
+Cap" — the metric misapplied.
 
-So peer standing is still shown for a passive holding and never used to justify leaving it. What
-applies instead is cost: funds reporting the identical `benchmarkName` are compared on expense ratio,
+Even measured correctly, a low standing among same-index funds is a gap of a few hundredths of a point
+a year, which never justifies paying tax and exit load to move. So standing is still shown for a
+passive holding and never used to justify leaving it. What applies instead is cost: funds reporting the identical `benchmarkName` are compared on expense ratio,
 which on live data surfaces things like a 0.19% Nifty 50 fund against a 0.07% one tracking the same
 index. Duplication still counts — owning the index twice is real.
 
@@ -711,6 +757,11 @@ Firebase Auth + Firestore · Vitest
   snapshot alone.
 - **No fund manager tenure.** A 5Y record under a manager who left last year is noise. `fund_manager`
   is available on the feed but not yet ingested.
+- **Thematic peer groups come from a keyword table.** The feed files every theme under one label, so
+  `fundKind.ts` reads the theme from the scheme name. It leaves some funds in "Thematic (other)" and
+  several themes with too few funds to rank. The fund's own benchmark index would be the right key.
+- **Tracking is measured against other funds, not the index.** `indexReturns` is empty in the feed, so
+  a tracker's return is compared with funds on the same index rather than with the index itself.
 - **AUM is treated as neutral.** A small-cap fund with very large AUM may be unable to execute its
   mandate.
 

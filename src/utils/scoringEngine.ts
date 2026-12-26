@@ -1,4 +1,5 @@
 import { MutualFund, RiskLevel } from '@/types/mutualFund';
+import { fundKindOf, peerGroupKey, trackerGroupOf, type FundKind } from '@/utils/fundKind';
 import { toNumber, type NumericLike } from '@/utils/number';
 import { trackRecordOf, type TrackRecord } from '@/utils/trackRecord';
 
@@ -6,7 +7,9 @@ import { trackRecordOf, type TrackRecord } from '@/utils/trackRecord';
  * Scoring model
  * -------------
  * Every metric is converted to a *percentile within the fund's own peer group*
- * (sub-category where available, category otherwise) before being weighted.
+ * before being weighted. The peer group is the set of funds doing the same job
+ * — same index for a tracker, same sector for a sector fund, sub-category for
+ * the rest — and is defined in utils/fundKind.ts.
  *
  * This matters for three reasons:
  *
@@ -20,6 +23,8 @@ import { trackRecordOf, type TrackRecord } from '@/utils/trackRecord';
  *
  * Funds missing a metric are scored on the metrics they do have, with weights
  * renormalised over what was available — see `coverage` on ScoreBreakdown.
+ *
+ * Trackers are the exception to "every metric": see TRACKER_WEIGHTS.
  */
 
 export interface ScoringWeights {
@@ -68,6 +73,41 @@ export const defaultWeights: ScoringWeights = {
   consistency: 0.05,
   riskAdjustment: 0.1,
 };
+
+/**
+ * What a tracker is scored on, in place of the configurable weights.
+ *
+ * Alpha, information ratio, Sharpe and "beat the category" all measure distance
+ * from the index, which a tracker is built to have none of — and it carries
+ * alpha for only 27% of trackers in the dataset anyway. What separates two
+ * funds on one index is how much of the index return reaches the investor and
+ * what it costs. Inside a same-index group the return percentile *is* the
+ * tracking difference: among 24 Nifty 50 funds the 1Y returns span 0.69 points
+ * and fall 0.92 points per point of expense ratio.
+ *
+ * Fixed rather than configurable: these are not preferences. 5Y is left out
+ * because only one tracker in five has it, and scoring on it would shrink the
+ * rest toward 50 for being young rather than for tracking badly.
+ */
+const TRACKER_WEIGHTS: Omit<ScoringWeights, 'riskAdjustment'> = {
+  returns: { sixMonth: 0, oneYear: 0.2, threeYear: 0.4, fiveYear: 0 },
+  expenseRatio: 0.4,
+  sharpeRatio: 0,
+  sortinoRatio: 0,
+  alpha: 0,
+  informationRatio: 0,
+  categoryOutperformance: 0,
+  consistency: 0,
+};
+
+/**
+ * A tracker whose 1Y return is further than this from the median of the funds
+ * on its index is not tracking that index — the benchmark label is wrong, or
+ * the tracking is. Either way it has no business in that ranking. SEBI caps
+ * tracking error for equity index funds at 2%; this is tighter because it is
+ * a gap between funds on the same index, not between a fund and the index.
+ */
+const TRACKER_MAX_GAP_FROM_PEERS = 1.5;
 
 /**
  * Risk tilt per SEBI riskometer bucket. Positive favours lower risk.
@@ -241,13 +281,7 @@ export const METRIC_LABELS: Record<MetricKey, string> = METRICS.reduce(
   {} as Record<MetricKey, string>,
 );
 
-/**
- * Peer group key. Sub-category is what actually makes funds comparable
- * ('Small Cap Fund' vs 'Liquid Fund'); category is the fallback when the feed
- * did not give us one.
- */
-export const peerGroupKey = (fund: MutualFund): string =>
-  (fund.subCategory && fund.subCategory.trim()) || fund.category || 'Others';
+export { peerGroupKey };
 
 /** Sorted ascending values per metric, per peer group. */
 type PeerDistributions = Map<string, Partial<Record<MetricKey, number[]>>>;
@@ -306,9 +340,16 @@ export interface ScoreBreakdown {
   hasSufficientData: boolean;
   /** How much history the fund has, and where that figure came from. */
   trackRecord: TrackRecord;
+  /** Tracker, fund-of-funds or active — decides the peer group and the metrics. */
+  kind: FundKind;
   peerGroup: string;
   peerCount: number;
 }
+
+const medianOfSorted = (sorted: number[]): number => {
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+};
 
 /** Index of the first element >= value in a sorted ascending array. */
 const lowerBound = (sorted: number[], value: number): number => {
@@ -411,7 +452,12 @@ export const buildScoringContext = (
  * funds" is not information.
  */
 export const scoreFund = (fund: MutualFund, context: ScoringContext): ScoreBreakdown => {
-  const { weights, distributions, peerCounts } = context;
+  const { distributions, peerCounts } = context;
+  const kind = fundKindOf(fund);
+  const weights: ScoringWeights =
+    kind === 'tracker'
+      ? { ...TRACKER_WEIGHTS, riskAdjustment: context.weights.riskAdjustment }
+      : context.weights;
   const key = peerGroupKey(fund);
   const group = distributions.get(key) ?? {};
   const peerCount = peerCounts.get(key) ?? 0;
@@ -448,6 +494,19 @@ export const scoreFund = (fund: MutualFund, context: ScoringContext): ScoreBreak
 
   const track = trackRecordOf(fund);
 
+  // A tracker is only rankable when we know what it tracks and its return says
+  // it really is tracking it.
+  let comparable = true;
+  if (kind === 'tracker') {
+    const oneYear = usable(fund.returns.oneYear);
+    const peers = group.oneYear;
+    comparable =
+      trackerGroupOf(fund) != null &&
+      oneYear != null &&
+      peers != null &&
+      Math.abs(oneYear - medianOfSorted(peers)) <= TRACKER_MAX_GAP_FROM_PEERS;
+  }
+
   const shrunk = measuredScore * confidence + NEUTRAL_PERCENTILE * (1 - confidence);
 
   const tilt = RISK_TILT[fund.riskMetrics.risk ?? 'Moderate'] ?? 0;
@@ -462,8 +521,9 @@ export const scoreFund = (fund: MutualFund, context: ScoringContext): ScoreBreak
     // Track record is an independent gate: a fund can have decent coverage on
     // short-horizon metrics and still be too young to judge.
     hasSufficientData:
-      coverage >= MIN_RANKING_COVERAGE && peerCount >= 2 && !track.isNew,
+      coverage >= MIN_RANKING_COVERAGE && peerCount >= 2 && !track.isNew && comparable,
     trackRecord: track,
+    kind,
     peerGroup: key,
     peerCount,
   };
