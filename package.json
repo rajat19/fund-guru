@@ -26,6 +26,8 @@
     "sync:data:incremental": "tsx src/scripts/dataSync.ts --incremental",
     "sync:data:sample": "tsx src/scripts/dataSync.ts --max-schemes 100 --csv",
     "sync:data:offline": "tsx src/scripts/dataSync.ts --skip-firebase",
+    "sync:amfi": "tsx src/scripts/amfiSync.ts",
+    "sync:nav": "tsx src/scripts/navSync.ts",
     "verify:dataset": "tsx src/scripts/verifyDataset.ts"
   },
   "dependencies": {
