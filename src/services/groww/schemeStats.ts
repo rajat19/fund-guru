@@ -1,20 +1,17 @@
 import { GrowwSchemeStatsResponse } from '@/types/api';
-import { DEFAULT_HEADERS, delay, SCHEME_STATS_URL } from '@/services/groww/constant';
+import { delay, SCHEME_STATS_URL } from '@/services/groww/constant';
+import {
+  assertFailureBudget,
+  DEFAULT_MAX_FAILURE_RATE,
+  growwFetchJson,
+} from '@/services/groww/request';
 
 export const getSchemeStats = async (
   schemeCode: number | string,
 ): Promise<GrowwSchemeStatsResponse> => {
   const url = SCHEME_STATS_URL.replace('{scheme_code}', schemeCode.toString());
 
-  const response = await fetch(url, {
-    headers: DEFAULT_HEADERS,
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to fetch scheme stats for ${schemeCode}: ${response.statusText}`);
-  }
-
-  const data = await response.json();
+  const data = await growwFetchJson<GrowwSchemeStatsResponse>(url);
   return {
     ...data,
     scheme_code: typeof schemeCode === 'string' ? parseInt(schemeCode, 10) : schemeCode,
@@ -26,7 +23,8 @@ export const batchProcessSchemeStats = async (
   batchSize: number = 10,
   delayMs: number = 500,
   onProgress?: (msg: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  maxFailureRate: number = DEFAULT_MAX_FAILURE_RATE,
 ): Promise<Record<string, GrowwSchemeStatsResponse>> => {
   if (schemeCodes.length === 0) {
     return {};
@@ -35,6 +33,7 @@ export const batchProcessSchemeStats = async (
   console.log(`🔄 Processing ${schemeCodes.length} scheme stats in batches of ${batchSize}...`);
 
   const results: Record<string, GrowwSchemeStatsResponse> = {};
+  let failed = 0;
   const totalBatches = Math.ceil(schemeCodes.length / batchSize);
 
   for (let i = 0; i < schemeCodes.length; i += batchSize) {
@@ -55,6 +54,7 @@ export const batchProcessSchemeStats = async (
         return await getSchemeStats(schemeCode);
       } catch (error) {
         console.error(`❌ Error fetching stats for scheme ${schemeCode}:`, error);
+        failed++;
         return null;
       }
     });
@@ -65,6 +65,7 @@ export const batchProcessSchemeStats = async (
         results[result.scheme_code] = result;
       }
     });
+    assertFailureBudget('Scheme stats', failed, schemeCodes.length, maxFailureRate);
 
     // Add delay between batches
     if (i + batchSize < schemeCodes.length) {
@@ -72,6 +73,6 @@ export const batchProcessSchemeStats = async (
     }
   }
 
-  console.log(`✅ Successfully processed ${Object.keys(results).length} scheme stats`);
+  console.log(`✅ Successfully processed ${Object.keys(results).length} scheme stats (${failed} failed)`);
   return results;
 };
