@@ -399,9 +399,11 @@ const allocateWithinClass = (
     }
 
     // Drop the worst-scoring offender only, so one tiny share does not evict a
-    // whole class at once.
-    const drop = droppable.reduce((worst, f) =>
-      (f.score ?? 0) < (worst.score ?? 0) ? f : worst,
+    // whole class at once. `droppable` is non-empty here — the empty case
+    // returned above — so its first fund is a safe starting point.
+    const drop = droppable.reduce(
+      (worst, f) => ((f.score ?? 0) < (worst.score ?? 0) ? f : worst),
+      droppable[0],
     );
     onDrop(drop, split.get(drop.id) ?? 0);
     eligible = eligible.filter((f) => f.id !== drop.id);

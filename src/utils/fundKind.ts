@@ -62,7 +62,9 @@ export const trackedIndex = (fund: MutualFund): string | null => {
     .replace(/total return index|\btri\b/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(/\s*\bindex$/i, '')
+    // Whitespace is already collapsed to single spaces, so one optional space
+    // is all that can sit before a trailing "index".
+    .replace(/ ?\bindex$/i, '')
     .toUpperCase();
   return name || null;
 };

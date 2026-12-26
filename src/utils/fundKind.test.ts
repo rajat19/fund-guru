@@ -51,6 +51,20 @@ describe('trackedIndex', () => {
     );
   });
 
+  it('drops only a trailing whole-word "index"', () => {
+    const index = (benchmarkName: string) => trackedIndex(makeFund({ benchmarkName }));
+
+    expect(index('CRISIL-IBX Financial Services 3 to 6 Months Debt Index')).toBe(
+      'CRISIL-IBX FINANCIAL SERVICES 3 TO 6 MONTHS DEBT',
+    );
+    expect(index('Nifty 50\t \n Index')).toBe('NIFTY 50');
+    // In the middle of the name it is part of the name.
+    expect(index('CRISIL IBX Gilt Index - April 2028')).toBe('CRISIL IBX GILT INDEX - APRIL 2028');
+    // Not a whole word.
+    expect(index('Nifty Reindex')).toBe('NIFTY REINDEX');
+    expect(index('Index')).toBeNull();
+  });
+
   it('is null without a benchmark, so the tracker has no group', () => {
     const fund = makeFund({ schemeName: 'X Nifty 50 Index Fund', benchmarkName: ' ' });
     expect(trackedIndex(fund)).toBeNull();
