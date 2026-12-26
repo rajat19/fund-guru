@@ -133,8 +133,8 @@ export function FundExplorer() {
   const { universe, breakdownOf } = useFundScores();
 
   // From the unfiltered universe, so picking one house does not empty the list.
-  const fundHouses = useMemo(() => Array.from(new Set(universe.map(f => f.fundHouse))).filter(Boolean).sort(), [universe]);
-  const subCategories = useMemo(() => Array.from(new Set(universe.map(f => f.subCategory))).filter(Boolean).sort(), [universe]);
+  const fundHouses = useMemo(() => Array.from(new Set(universe.map(f => f.fundHouse))).filter(Boolean).sort((a, b) => a.localeCompare(b)), [universe]);
+  const subCategories = useMemo(() => Array.from(new Set(universe.map(f => f.subCategory))).filter(Boolean).sort((a, b) => a.localeCompare(b)), [universe]);
 
   const sortedFunds = useMemo(() => {
     const sign = dir === 'desc' ? -1 : 1;

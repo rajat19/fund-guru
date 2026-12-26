@@ -85,7 +85,7 @@ export const parseExplorerParams = (params: URLSearchParams): ExplorerState => {
   }
   for (const key of NUMBER_FILTERS) {
     const raw = params.get(key);
-    const value = raw === null || raw.trim() === '' ? NaN : Number(raw);
+    const value = raw === null || raw.trim() === '' ? Number.NaN : Number(raw);
     if (Number.isFinite(value)) filters[key] = value;
   }
 
