@@ -78,6 +78,27 @@ const maturityYearOf = (fund: MutualFund): string | null => {
 };
 
 /**
+ * What a target-maturity fund lends to, read from its benchmark. Two funds
+ * maturing in the same year are only comparable when they hold the same kind of
+ * bond: grouped by year alone, every gilt fund sat at the bottom of its group
+ * and the score was ranking credit risk taken.
+ *
+ * ponytail: four buckets by keyword. Almost every one of these funds has an
+ * index of its own (73 indices for 89 funds), so grouping by exact index would
+ * leave nearly all of them without a peer. Mixes such as 70:30 and 30:70 share
+ * a bucket; split them if the groups ever get large enough to afford it.
+ */
+const bondTypeOf = (fund: MutualFund): string | null => {
+  const benchmark = fund.benchmarkName ?? '';
+  const gilt = /gilt|g-?sec/i.test(benchmark);
+  const sdl = /sdl/i.test(benchmark);
+  if (/psu|cpse|aaa|bharat bond|financial/i.test(benchmark)) return 'PSU & corporate';
+  if (gilt && sdl) return 'Gilt & SDL';
+  if (sdl) return 'SDL';
+  return gilt ? 'Gilt' : null;
+};
+
+/**
  * The group a tracker is comparable within, or null when the data does not say
  * what it tracks — in which case it has no peers and cannot be ranked.
  */
@@ -86,7 +107,8 @@ export const trackerGroupOf = (fund: MutualFund): string | null => {
   if (COMMODITY_TRACKERS.has(sub)) return sub;
   if (sub === TARGET_MATURITY) {
     const year = maturityYearOf(fund);
-    return year ? `${TARGET_MATURITY} ${year}` : null;
+    const bondType = bondTypeOf(fund);
+    return year && bondType ? `${TARGET_MATURITY} ${year} ${bondType}` : null;
   }
   const index = trackedIndex(fund);
   return index ? indexGroupKey(index) : null;
@@ -114,15 +136,17 @@ export const dominantSectorOf = (fund: MutualFund): string | null => {
 /**
  * Themes, read from the scheme name. First match wins, so order matters.
  *
+ * Banking, healthcare and international funds are filed under 'Sectoral' or
+ * their own sub-categories in the feed, so they have no row here.
+ *
  * ponytail: a hand-kept keyword table, because the feed files every theme under
  * one 'Thematic' label. On the 2026-09 dataset it explained 39-59% of thematic
  * return variance and left 25 of 204 funds unclassified. Replace it with the
  * fund's own benchmark index once index data is ingested.
  */
 const THEMES: Array<[string, RegExp]> = [
-  ['Banking & Financial', /bank|financ|bfsi/i],
-  ['Technology', /\bit\b|tech|digital|innovation|internet/i],
-  ['Healthcare', /pharma|health/i],
+  ['Innovation', /innovat/i],
+  ['Technology', /\bit\b|tech|digital|internet/i],
   ['Infrastructure', /infra|housing|realty|real estate|construction/i],
   ['Consumption', /consum|fmcg|rural/i],
   ['Energy & Resources', /energy|power|oil|gas|natural resources|commodit|metal/i],
@@ -135,11 +159,35 @@ const THEMES: Array<[string, RegExp]> = [
   ['Business Cycle', /business cycle|special|opportunit/i],
   ['Quant & Factor', /quant|momentum|low vol|quality|alpha|factor|equal weight|value/i],
   ['Dividend Yield', /dividend/i],
-  ['International', /global|\bus\b|international|world|china|japan|europe|emerging|overseas/i],
 ];
 
-const themeOf = (fund: MutualFund): string | null =>
-  THEMES.find(([, pattern]) => pattern.test(fund.schemeName ?? ''))?.[0] ?? null;
+/**
+ * The scheme name without the fund house it opens with. "Bank of India
+ * Consumption Fund" is not a banking fund and "Quantum Ethical Fund" is not a
+ * quant fund; only the words after the house say what a scheme invests in.
+ *
+ * Shared leading words rather than the whole house name, because the two do not
+ * always match: Kotak Mahindra's schemes are named "Kotak ...".
+ */
+const nameWithoutHouse = (fund: MutualFund): string => {
+  const name = (fund.schemeName ?? '').split(/\s+/);
+  const house = (fund.fundHouse ?? '').toLowerCase().split(/\s+/);
+  let shared = 0;
+  while (shared < name.length && name[shared].toLowerCase() === house[shared]) shared++;
+  return name.slice(shared).join(' ');
+};
+
+const themeOf = (fund: MutualFund): string | null => {
+  const name = nameWithoutHouse(fund);
+  return THEMES.find(([, pattern]) => pattern.test(name))?.[0] ?? null;
+};
+
+/**
+ * Thematic funds that no theme claimed. Not a peer group: an IPO fund, an
+ * ethical fund and a conglomerate fund share nothing but this label, so the
+ * scoring engine gives them no peers at all.
+ */
+export const UNGROUPED_THEMATIC = 'Thematic (other)';
 
 /**
  * Peer group key: the set of funds this one is percentile-ranked against. Also
@@ -164,7 +212,7 @@ export const peerGroupKey = (fund: MutualFund): string => {
   }
   if (sub === 'Thematic') {
     const theme = themeOf(fund);
-    return theme ? `${theme} theme` : 'Thematic (other)';
+    return theme ? `${theme} theme` : UNGROUPED_THEMATIC;
   }
   return sub;
 };

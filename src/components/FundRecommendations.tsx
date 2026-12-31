@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { MutualFund } from '@/types/mutualFund';
 import { useFundScores } from '@/hooks/useFundScores';
+import { isSectorBet, peerGroupKey } from '@/utils/fundKind';
 import { ScoredFund } from '@/utils/scoringEngine';
 import { FundCard } from './FundCard';
 import { Separator } from './ui/separator';
@@ -11,21 +12,26 @@ interface FundRecommendationsProps {
 
 export function FundRecommendations({ currentFund }: FundRecommendationsProps) {
   const { universe, rank } = useFundScores();
+  // The group the score is a position in. Not the sub-category: 'Large Cap' is
+  // mostly index funds, and they would fill an active fund's peer list.
+  const peerGroup = peerGroupKey(currentFund);
 
-  const { topCategory, topSubCategory, topFundHouse } = useMemo(() => {
-    if (!universe.length) return { topCategory: [], topSubCategory: [], topFundHouse: [] };
+  const { topCategory, topPeers, topFundHouse } = useMemo(() => {
+    if (!universe.length) return { topCategory: [], topPeers: [], topFundHouse: [] };
 
     const ranked = rank(universe.filter((f) => f.id !== currentFund.id));
 
     const top5 = (predicate: (fund: ScoredFund) => boolean) =>
       ranked.filter(predicate).slice(0, 5);
 
+    // Sector and thematic funds stay out of the two lists that mix peer groups,
+    // where a high score would read as a case for the sector.
     return {
-      topCategory: top5((f) => f.category === currentFund.category),
-      topSubCategory: top5((f) => f.subCategory === currentFund.subCategory),
-      topFundHouse: top5((f) => f.fundHouse === currentFund.fundHouse),
+      topCategory: top5((f) => f.category === currentFund.category && !isSectorBet(f)),
+      topPeers: top5((f) => f.breakdown.peerGroup === peerGroup),
+      topFundHouse: top5((f) => f.fundHouse === currentFund.fundHouse && !isSectorBet(f)),
     };
-  }, [universe, currentFund, rank]);
+  }, [universe, currentFund, rank, peerGroup]);
 
   const allFunds = universe;
 
@@ -53,7 +59,7 @@ export function FundRecommendations({ currentFund }: FundRecommendationsProps) {
         Funds comparable to this one, ranked by peer score. Not a recommendation to buy.
       </p>
 
-      {renderSection(`Highest scoring in ${currentFund.subCategory}`, topSubCategory)}
+      {renderSection(`Highest scoring in ${peerGroup}`, topPeers)}
       {renderSection(`Highest scoring in ${currentFund.category}`, topCategory)}
       {renderSection(`Highest scoring from ${currentFund.fundHouse}`, topFundHouse)}
     </div>

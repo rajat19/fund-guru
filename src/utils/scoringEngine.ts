@@ -5,6 +5,7 @@ import {
   isSectorBet,
   peerGroupKey,
   trackerGroupOf,
+  UNGROUPED_THEMATIC,
   type FundKind,
 } from '@/utils/fundKind';
 import { toNumber, type NumericLike } from '@/utils/number';
@@ -64,8 +65,10 @@ export const METRIC_LABELS: Record<MetricKey, string> = {
   consistency: 'Consistency across periods',
   cost: 'Low expense ratio',
   volatility: 'Low volatility',
-  tracking3y: '3Y return against funds on the same index',
-  tracking1y: '1Y return against funds on the same index',
+  // No "on the same index": the peer group is named next to these wherever they
+  // are shown, and for gold, silver and target-maturity funds it is not an index.
+  tracking3y: '3Y return',
+  tracking1y: '1Y return',
 };
 
 type MetricWeights = Partial<Record<MetricKey, number>>;
@@ -196,8 +199,14 @@ const MAX_YIELD_OVER_PEERS = 0.5;
  * on its index is not tracking that index — the benchmark label is wrong, or
  * the tracking is. SEBI caps tracking error for equity index funds at 2%; this
  * is tighter because it is a gap between funds on the same index.
+ *
+ * The allowance is the larger of a fixed number of points and a share of the
+ * median return, because a gap scales with the return: in a year silver returned
+ * 65%, a fixed 1.5 points threw out three of ten silver funds that were
+ * tracking it perfectly well.
  */
-const TRACKER_MAX_GAP_FROM_PEERS = 1.5;
+const TRACKER_MAX_GAP_POINTS = 1.5;
+const TRACKER_MAX_GAP_SHARE = 0.05;
 
 /**
  * The index fund an active fund has to have beaten: the cheap alternative that
@@ -306,6 +315,13 @@ const PERIODS: Array<{ key: SignalKey; label: string }> = [
   { key: 'early', label: 'Years 4-5 back' },
 ];
 
+/**
+ * Periods needed before there is a consistency signal at all. One period is a
+ * single trailing return, which is exactly what the signal exists to avoid
+ * leaning on.
+ */
+const MIN_PERIODS = 2;
+
 export interface PeriodStanding {
   label: string;
   /** Annualised return over the period, in percent. */
@@ -374,7 +390,9 @@ export interface ScoreBreakdown {
   /**
    * Why the fund is kept out of curated rankings, one sentence each. Empty
    * means it passed every gate. A fund can be measurable and still excluded —
-   * too small, too costly, too young — and it keeps its score when it is.
+   * too small, too costly, too young — and it keeps its score when it is. When
+   * the fund cannot be measured (`hasSufficientData` false), the reason for that
+   * is always the first entry.
    */
   exclusions: string[];
   /** How much history the fund has, and where that figure came from. */
@@ -479,8 +497,11 @@ export const scoreFund = (fund: MutualFund, context: ScoringContext): ScoreBreak
   const rules = PROFILE_RULES[profileOf(fund, kind)];
   const weights: MetricWeights = rules.weights ?? context.weights;
   const key = peerGroupKey(fund);
-  const group = distributions.get(key) ?? {};
-  const peerCount = peerCounts.get(key) ?? 0;
+  // Thematic funds no theme claimed share a label, not a strategy. They are
+  // given no peers rather than percentiles against each other.
+  const ungrouped = key === UNGROUPED_THEMATIC;
+  const group = (ungrouped ? undefined : distributions.get(key)) ?? {};
+  const peerCount = ungrouped ? 0 : (peerCounts.get(key) ?? 0);
   const signals = signalsOf(fund);
 
   const percentileOf = (signal: SignalKey): number | null => {
@@ -502,7 +523,8 @@ export const scoreFund = (fund: MutualFund, context: ScoringContext): ScoreBreak
   });
 
   const measured: Record<MetricKey, number | null> = {
-    consistency: periods.length > 0 ? mean(periods.map((p) => p.percentile)) : null,
+    consistency:
+      periods.length >= MIN_PERIODS ? mean(periods.map((p) => p.percentile)) : null,
     cost: inverted('cost'),
     volatility: inverted('volatility'),
     tracking3y: percentileOf('threeYear'),
@@ -524,9 +546,14 @@ export const scoreFund = (fund: MutualFund, context: ScoringContext): ScoreBreak
     const percentile = measured[metric];
     if (percentile == null) continue;
 
+    // A missing period is a missing third of the consistency signal, so it is
+    // left out of the measured weight and shrinks the score toward neutral like
+    // any other gap. Counting two periods as the whole signal made a short
+    // history look better than a long one.
+    const backed = metric === 'consistency' ? (weight * periods.length) / PERIODS.length : weight;
     percentiles[metric] = percentile;
-    weightedSum += percentile * weight;
-    usedWeight += weight;
+    weightedSum += percentile * backed;
+    usedWeight += backed;
   }
 
   const measuredScore = usedWeight > 0 ? weightedSum / usedWeight : NEUTRAL_PERCENTILE;
@@ -539,58 +566,67 @@ export const scoreFund = (fund: MutualFund, context: ScoringContext): ScoreBreak
   const shrunk = measuredScore * confidence + NEUTRAL_PERCENTILE * (1 - confidence);
 
   const track = trackRecordOf(fund);
-  const exclusions: string[] = [];
 
   // --- Can it be measured at all? -------------------------------------------
 
-  // A tracker is only comparable when we know what it tracks and its return
-  // says it really is tracking it.
-  let comparable = true;
-  if (kind === 'tracker') {
-    const oneYear = signals.oneYear;
-    const peers = group.oneYear;
-    if (trackerGroupOf(fund) == null) {
-      comparable = false;
-      exclusions.push(
-        'Its benchmark is not published, so it cannot be compared with funds on the same index',
-      );
-    } else if (oneYear != null && peers?.length) {
-      const gap = oneYear - medianOfSorted(peers);
-      if (Math.abs(gap) > TRACKER_MAX_GAP_FROM_PEERS) {
-        comparable = false;
-        exclusions.push(
-          `1Y return is ${Math.abs(gap).toFixed(1)} points ${gap > 0 ? 'above' : 'below'} the other ${key} funds, so it is not tracking that index or is mislabelled`,
-        );
-      }
-    } else {
-      comparable = false;
+  /**
+   * The one reason the fund cannot be placed against its peers, or null when it
+   * can. Every way of being unmeasurable returns a sentence, so a fund is never
+   * left with no score and no explanation.
+   */
+  const whyUnmeasurable = (): string | null => {
+    if (ungrouped) {
+      return 'Its theme is shared by too few funds in the dataset to form a peer group';
     }
-  }
+    if (kind === 'tracker' && trackerGroupOf(fund) == null) {
+      return 'Its benchmark is not published, so it cannot be compared with funds on the same index';
+    }
+    if (track.isNew) return 'Under 1 year of history';
+    if (peerCount < 2) return 'No comparable fund in the dataset';
+
+    // A tracker is only comparable when its return says it really is tracking
+    // what its peers track.
+    if (kind === 'tracker') {
+      const oneYear = signals.oneYear;
+      if (oneYear == null || !group.oneYear?.length) {
+        return 'No 1Y return is published, so its tracking cannot be checked against its peers';
+      }
+      const median = medianOfSorted(group.oneYear);
+      const gap = oneYear - median;
+      const allowed = Math.max(TRACKER_MAX_GAP_POINTS, Math.abs(median) * TRACKER_MAX_GAP_SHARE);
+      if (Math.abs(gap) > allowed) {
+        return `1Y return is ${Math.abs(gap).toFixed(1)} points ${gap > 0 ? 'above' : 'below'} the other ${key} funds, so it is not tracking that index or is mislabelled`;
+      }
+    }
+
+    // Cost and volatility alone are not a standing: where returns are part of
+    // the score, they have to be there.
+    if ((toNumber(weights.consistency) ?? 0) > 0 && measured.consistency == null) {
+      return 'Returns are published for fewer than two periods, so its standing over time cannot be measured';
+    }
+    if (coverage < MIN_RANKING_COVERAGE) {
+      return `Only ${Math.round(coverage * 100)}% of the scored data is published for it`;
+    }
+    return null;
+  };
+
+  const unmeasurable = whyUnmeasurable();
+  const hasSufficientData = unmeasurable == null;
+  const exclusions: string[] = unmeasurable == null ? [] : [unmeasurable];
 
   const history = longestReturnHorizonYears(fund);
-  if (track.isNew) {
-    exclusions.push('Under 1 year of history');
-  } else if (history < rules.minHistoryYears) {
+  if (!track.isNew && history < rules.minHistoryYears) {
     exclusions.push(
       `Under ${rules.minHistoryYears} year${rules.minHistoryYears === 1 ? '' : 's'} of return history`,
     );
   }
 
-  if (coverage < MIN_RANKING_COVERAGE) {
-    exclusions.push(`Only ${Math.round(coverage * 100)}% of the scored data is published for it`);
-  }
-
   const minPeers = isSectorBet(fund) && kind === 'active' ? MIN_SECTOR_PEERS : rules.minPeers;
-  if (peerCount < minPeers) {
+  if (peerCount >= 2 && peerCount < minPeers) {
     exclusions.push(
-      peerCount <= 1
-        ? 'No comparable fund in the dataset'
-        : `Only ${peerCount} comparable funds (${key}), too few for a rank to mean much`,
+      `Only ${peerCount} comparable funds (${key}), too few for a rank to mean much`,
     );
   }
-
-  const hasSufficientData =
-    coverage >= MIN_RANKING_COVERAGE && peerCount >= 2 && !track.isNew && comparable;
 
   // --- Does it belong in a curated list? ------------------------------------
 
@@ -607,8 +643,9 @@ export const scoreFund = (fund: MutualFund, context: ScoringContext): ScoreBreak
   }
 
   // Unknown AUM is not a failure; a missing field should not condemn a fund.
+  // The feed writes a missing size as 0, so 0 is unknown too.
   const aum = usable(fund.aum);
-  if (aum != null && aum < rules.minAumCr) {
+  if (aum != null && aum > 0 && aum < rules.minAumCr) {
     exclusions.push(`Assets of ${formatCrore(aum)} are under the ${formatCrore(rules.minAumCr)} floor`);
   }
 

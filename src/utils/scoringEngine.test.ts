@@ -97,12 +97,30 @@ describe('consistency', () => {
     expect(periods[2].annualisedReturn).toBeCloseTo(9, 6);
   });
 
-  it('uses the periods a younger fund does have', () => {
+  it('uses the periods a younger fund does have, at the weight they have earned', () => {
     const young = covered('young', 0, { returns: { oneYear: 20, threeYear: 20 } });
     const breakdown = scoreIn(young, field());
 
     expect(breakdown.periods).toHaveLength(2);
     expect(breakdown.percentiles.consistency).toBeGreaterThan(80);
+    // Two of three periods back two thirds of the 0.5 consistency weight; cost
+    // and volatility are whole. A short history must not look like a full one.
+    expect(breakdown.coverage).toBeCloseTo(0.5 * (2 / 3) + 0.5, 6);
+    expect(breakdown.score).toBeLessThan(breakdown.measuredScore);
+  });
+
+  it('does not treat a single period as consistency', () => {
+    // One return is the trailing number the signal exists to avoid leaning on.
+    // Judged on it, a fund with one bad year was placed in the bottom 4% of its
+    // peers at 80% coverage.
+    const oneYearOld = covered('one-year', 0, { returns: { oneYear: 1 } });
+    const breakdown = scoreIn(oneYearOld, field());
+
+    expect(breakdown.periods).toHaveLength(1);
+    expect(breakdown.percentiles.consistency).toBeUndefined();
+    expect(breakdown.hasSufficientData).toBe(false);
+    expect(breakdown.score).toBeNull();
+    expect(breakdown.exclusions[0]).toMatch(/fewer than two periods/);
   });
 
   it('does not let one strong year carry a fund', () => {
@@ -224,7 +242,22 @@ describe('missing data', () => {
     expect(breakdown.coverage).toBeCloseTo(0.3, 6);
     expect(breakdown.hasSufficientData).toBe(false);
     expect(breakdown.score).toBeNull();
-    expect(breakdown.exclusions).toContain('Only 30% of the scored data is published for it');
+    // One reason for being unmeasurable, the most basic one, and always first.
+    expect(breakdown.exclusions[0]).toBe('Under 1 year of history');
+  });
+
+  it('says how little data there is when that is what is missing', () => {
+    // Three years of returns and nothing else: two thirds of the consistency
+    // weight, and neither cost nor volatility.
+    const bare = makeFund({
+      id: 'bare',
+      subCategory: 'Flexi Cap',
+      returns: { oneYear: 12, threeYear: 12 },
+    });
+    const breakdown = scoreIn(bare, field());
+
+    expect(breakdown.score).toBeNull();
+    expect(breakdown.exclusions[0]).toBe('Only 33% of the scored data is published for it');
   });
 
   it('shrinks the score toward neutral for the signals it lacks', () => {
@@ -343,6 +376,23 @@ describe('gates', () => {
 
   it('does not hold an unknown AUM against a fund', () => {
     expect(exclusionsOf(covered('unknown', 14, { aum: undefined }))).toEqual([]);
+    // The feed writes a missing size as 0, not as nothing.
+    expect(exclusionsOf(covered('zero', 14, { aum: 0 }))).toEqual([]);
+  });
+
+  it('gives thematic funds with no recognised theme no peers at all', () => {
+    // An IPO fund and an ethical fund share a label, not a strategy.
+    const strays = ['Pioneer', 'Recently Listed IPO', 'Ethical', 'Services', 'Conglomerate'].map(
+      (name, i) =>
+        covered(`stray-${i}`, 10 + i, { schemeName: `X ${name} Fund`, subCategory: 'Thematic' }),
+    );
+    const breakdown = scoreFund(strays[0], buildScoringContext(strays));
+
+    expect(breakdown.peerGroup).toBe('Thematic (other)');
+    expect(breakdown.peerCount).toBe(0);
+    expect(breakdown.periods).toEqual([]);
+    expect(breakdown.score).toBeNull();
+    expect(breakdown.exclusions[0]).toMatch(/too few funds .* to form a peer group/);
   });
 
   it('screens out the costliest quarter of the peer group', () => {
@@ -634,6 +684,37 @@ describe('trackers', () => {
       expect.stringMatching(/^1Y return is \d\.\d points above the other NIFTY 50 index funds/),
     ]);
     expect(scoreFund(trackers[1], strayContext).exclusions).toEqual([]);
+  });
+
+  it('allow a wider gap when the index itself moved a long way', () => {
+    // Silver returned about 65% in a year. A fund 2.4 points off that is
+    // tracking it; the same gap on a 10% return is not.
+    const silver = (id: string, oneYear: number) =>
+      makeFund({
+        id,
+        schemeName: `${id} Silver ETF FoF Direct Growth`,
+        subCategory: 'Silver',
+        aum: 2000,
+        expenseRatio: 0.3,
+        returns: { oneYear },
+      });
+    const funds = [silver('a', 65), silver('b', 65.2), silver('c', 64.8), silver('wide', 67.4)];
+    const silverContext = buildScoringContext(funds);
+
+    expect(scoreFund(funds[3], silverContext).exclusions).toEqual([]);
+
+    const stray = tracker('stray', { returns: { oneYear: 12.4, threeYear: 12 } });
+    expect(scoreFund(stray, buildScoringContext([...universe, stray])).score).toBeNull();
+  });
+
+  it('say why when there is no 1Y return to check the tracking with', () => {
+    // Three years of history, so not new, but nothing to compare over one year.
+    // It used to get no score and no reason, and so passed every gate.
+    const blank = tracker('blank', { returns: { threeYear: 12 } });
+    const breakdown = scoreFund(blank, buildScoringContext([...universe, blank]));
+
+    expect(breakdown.score).toBeNull();
+    expect(breakdown.exclusions[0]).toMatch(/No 1Y return is published/);
   });
 
   it('cannot be ranked without knowing the index', () => {

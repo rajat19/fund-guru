@@ -4,7 +4,7 @@ import {
   type MfHolding,
   type SipHolding,
 } from '@/types/userHoldings';
-import { isPassive } from '@/utils/fundKind';
+import { fundKindOf, trackedIndex } from '@/utils/fundKind';
 import {
   peerGroupKey,
   rankFundsWithContext,
@@ -671,14 +671,13 @@ const breakEvenYearsFor = (
  * in expense ratio and tracking difference, and the expense ratio is published.
  * That comparison replaces the peer-standing one.
  */
-export { isPassive };
-
 /**
  * The cheapest scheme tracking the same benchmark, when it is materially cheaper.
  *
  * The right question for a passive holding: same index, lower fee. Only funds
- * reporting the identical `benchmarkName` are compared, because that is the only
- * evidence in the dataset that two schemes are tracking the same thing.
+ * reporting the same benchmark are compared, because that is the only evidence
+ * in the dataset that two schemes are tracking the same thing. Not the peer
+ * group: target-maturity funds share a group across different indices.
  */
 export interface CheaperTracker {
   fund: MutualFund;
@@ -697,7 +696,7 @@ const findCheaperTracker = (
   universe: MutualFund[],
   currentValue: number | null,
 ): CheaperTracker | null => {
-  const benchmark = fund.benchmarkName?.trim();
+  const benchmark = trackedIndex(fund);
   const ownTer = toNumber(fund.expenseRatio);
   if (!benchmark || ownTer == null) return null;
 
@@ -705,8 +704,8 @@ const findCheaperTracker = (
 
   for (const candidate of universe) {
     if (candidate.id === fund.id) continue;
-    if (candidate.benchmarkName?.trim() !== benchmark) continue;
-    if (!isPassive(candidate)) continue;
+    if (trackedIndex(candidate) !== benchmark) continue;
+    if (fundKindOf(candidate) !== 'tracker') continue;
 
     const ter = toNumber(candidate.expenseRatio);
     if (ter == null) continue;
@@ -741,6 +740,16 @@ const formatMonths = (months: number): string =>
   months >= 12
     ? `${Math.floor(months / 12)}y ${months % 12}m`
     : `${months} month${months === 1 ? '' : 's'}`;
+
+/**
+ * Why a fund with enough history still has no standing, in the engine's own
+ * words. The engine puts that reason first in `exclusions`; it is usually not
+ * missing data — the fund is alone in its group, or is not tracking its index.
+ */
+const unmeasuredReason = (breakdown: ScoreBreakdown): string => {
+  const reason = breakdown.exclusions[0] ?? 'Too little data is published for it';
+  return `Not placed against its peers: ${reason.charAt(0).toLowerCase()}${reason.slice(1)}.`;
+};
 
 /* ---------------------------------------------------------------------------
  * Per-holding signals and verdict
@@ -794,7 +803,7 @@ const holdingSignals = (
       tone: 'neutral',
       message: track.isNew
         ? `Only ${track.years.toFixed(1)} years of history — too little to judge against peers.`
-        : `Only ${Math.round(breakdown.coverage * 100)}% of the scored metrics are available for this fund, so its standing is not reliable.`,
+        : unmeasuredReason(breakdown),
     });
   } else if (evaluated.isPassive) {
     // Standing is reported above as context; no top/bottom framing for a tracker.
@@ -949,7 +958,7 @@ const holdingVerdict = (
       verdict: 'unjudged',
       reason: breakdown.trackRecord.isNew
         ? `Only ${breakdown.trackRecord.years.toFixed(1)} years of history. Too little to rank against peers either way.`
-        : `Only ${Math.round(breakdown.coverage * 100)}% of the scored metrics are published for this fund, which is not enough to place it against its peers.`,
+        : unmeasuredReason(breakdown),
     };
   }
 
@@ -961,7 +970,7 @@ const holdingVerdict = (
     worstOverlap.otherRanksHigher;
 
   /*
-   * A passive fund is never "weak" on peer standing — see isPassive. Duplication
+   * A passive fund is never "weak" on peer standing — see fundKindOf. Duplication
    * still counts, because two funds tracking the same index really are one bet.
    */
   if (evaluated.isPassive) {
@@ -970,8 +979,8 @@ const holdingVerdict = (
       return {
         verdict: 'keep',
         reason: cheaper
-          ? `An index fund, so where it ranks is not the test — it is meant to track, not beat. Cost is the test, and ${schemeNameOf(cheaper.fund)} tracks the same benchmark at ${cheaper.expenseRatio.toFixed(2)}% against this fund's ${(toNumber(fund.expenseRatio) ?? 0).toFixed(2)}%${cheaper.annualSavingRupees != null ? `, about ${formatRupees(cheaper.annualSavingRupees)} a year on this position` : ''}.`
-          : `An index fund, so where it ranks is not the test — it is meant to track, not beat. No cheaper scheme tracking the same benchmark was found in the dataset.`,
+          ? `A passive fund, so where it ranks is not the test — it is meant to track, not beat. Cost is the test, and ${schemeNameOf(cheaper.fund)} tracks the same benchmark at ${cheaper.expenseRatio.toFixed(2)}% against this fund's ${(toNumber(fund.expenseRatio) ?? 0).toFixed(2)}%${cheaper.annualSavingRupees != null ? `, about ${formatRupees(cheaper.annualSavingRupees)} a year on this position` : ''}.`
+          : `A passive fund, so where it ranks is not the test — it is meant to track, not beat. No cheaper scheme tracking the same benchmark was found in the dataset.`,
       };
     }
   }
@@ -1115,7 +1124,7 @@ const sipSignals = (
       tone: 'neutral',
       message: breakdown.trackRecord.isNew
         ? `Only ${breakdown.trackRecord.years.toFixed(1)} years of history to judge this fund on.`
-        : `Only ${Math.round(breakdown.coverage * 100)}% of the scored metrics are available for this fund.`,
+        : unmeasuredReason(breakdown),
     });
   } else if (evaluated.isPassive) {
     // Reported above as context; no top/bottom framing for a tracker.
@@ -1216,7 +1225,7 @@ const sipVerdict = (
       verdict: 'review',
       reason: breakdown.trackRecord.isNew
         ? `Only ${breakdown.trackRecord.years.toFixed(1)} years of history, so this SIP is going into a fund with no judgeable record yet.`
-        : `Only ${Math.round(breakdown.coverage * 100)}% of the scored metrics are published for this fund, so where it stands against peers is unclear.`,
+        : unmeasuredReason(breakdown),
     };
   }
 
@@ -1239,8 +1248,8 @@ const sipVerdict = (
     return {
       verdict: cheaper ? 'review' : 'continue',
       reason: cheaper
-        ? `An index fund, so its rank is not the test. Cost is, and ${schemeNameOf(cheaper.fund)} tracks the same benchmark at ${cheaper.expenseRatio.toFixed(2)}% against ${(toNumber(fund.expenseRatio) ?? 0).toFixed(2)}% — worth checking before the next instalment, since redirecting costs nothing.`
-        : `An index fund tracking its benchmark, and no cheaper scheme on the same benchmark was found. Its rank is not the relevant test.`,
+        ? `A passive fund, so its rank is not the test. Cost is, and ${schemeNameOf(cheaper.fund)} tracks the same benchmark at ${cheaper.expenseRatio.toFixed(2)}% against ${(toNumber(fund.expenseRatio) ?? 0).toFixed(2)}% — worth checking before the next instalment, since redirecting costs nothing.`
+        : `A passive fund tracking its benchmark, and no cheaper scheme on the same benchmark was found. Its rank is not the relevant test.`,
     };
   }
 
@@ -1382,6 +1391,10 @@ export const evaluatePortfolio = (input: EvaluationInput): PortfolioEvaluation =
     const fund = holding.fundId ? byId.get(holding.fundId) ?? null : null;
     const breakdown = fund ? scoreFund(fund, input.context) : null;
     const standing = breakdown ? breakdown.measuredScore : null;
+    // The engine's own answer, so a fund scored as a tracker is judged as one.
+    // Gold, silver and target-maturity funds are trackers with no "index" in
+    // their name.
+    const passive = breakdown?.kind === 'tracker';
 
     const invested = holding.investedAmount;
     const currentValue = holding.currentValue;
@@ -1418,16 +1431,14 @@ export const evaluatePortfolio = (input: EvaluationInput): PortfolioEvaluation =
       // No "better peer" for a tracker: the comparison is cost against the same
       // benchmark, which is `cheaperTracker`, not rank against active funds.
       betterPeer:
-        fund != null && standing != null && breakdown?.hasSufficientData && !isPassive(fund)
+        fund != null && standing != null && breakdown?.hasSufficientData && !passive
           ? findBetterPeer(fund, standing, groups, input.context, heldIds)
           : null,
       breakEvenYears: null,
       worstOverlap: null,
-      isPassive: fund != null && isPassive(fund),
+      isPassive: passive,
       cheaperTracker:
-        fund != null && isPassive(fund)
-          ? findCheaperTracker(fund, input.universe, currentValue)
-          : null,
+        fund != null && passive ? findCheaperTracker(fund, input.universe, currentValue) : null,
     };
   });
 
@@ -1532,6 +1543,10 @@ export const evaluatePortfolio = (input: EvaluationInput): PortfolioEvaluation =
     const fund = sip.fundId ? byId.get(sip.fundId) ?? null : null;
     const breakdown = fund ? scoreFund(fund, input.context) : null;
     const standing = breakdown ? breakdown.measuredScore : null;
+    // The engine's own answer, so a fund scored as a tracker is judged as one.
+    // Gold, silver and target-maturity funds are trackers with no "index" in
+    // their name.
+    const passive = breakdown?.kind === 'tracker';
     const perYear = INSTALMENTS_PER_YEAR[sip.frequency];
 
     return {
@@ -1548,13 +1563,13 @@ export const evaluatePortfolio = (input: EvaluationInput): PortfolioEvaluation =
       // No "better peer" for a tracker: the comparison is cost against the same
       // benchmark, which is `cheaperTracker`, not rank against active funds.
       betterPeer:
-        fund != null && standing != null && breakdown?.hasSufficientData && !isPassive(fund)
+        fund != null && standing != null && breakdown?.hasSufficientData && !passive
           ? findBetterPeer(fund, standing, groups, input.context, heldIds)
           : null,
       worstOverlap: null,
-      isPassive: fund != null && isPassive(fund),
+      isPassive: passive,
       cheaperTracker:
-        fund != null && isPassive(fund) ? findCheaperTracker(fund, input.universe, null) : null,
+        fund != null && passive ? findCheaperTracker(fund, input.universe, null) : null,
     };
   });
 

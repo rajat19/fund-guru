@@ -427,6 +427,62 @@ describe('buildPortfolio — gates and edge cases', () => {
     expect(result.funds.map((f) => f.fund.id).sort()).toEqual(['low', 'low2']);
   });
 
+  it('never picks a sector fund, however well it scores in its sector', () => {
+    // Five banking funds outscoring everything: enough peers to be ranked, and
+    // a fifth sub-category the builder would otherwise reach for.
+    const sectorFunds = [0, 1, 2, 3, 4].map((n) =>
+      eligible(
+        `bank-${n}`,
+        {
+          category: 'Equity',
+          subCategory: 'Sectoral',
+          fundHouse: `Bank House ${n}`,
+          sectors: { equitySectors: { Financial: 90 } },
+        },
+        40 - n,
+      ),
+    );
+    const funds = [...universe(), ...sectorFunds];
+    const input = {
+      totalAmount: 500_000,
+      maxRisk: 'Very High',
+      allocation: { equity: 100 },
+      fundCount: 5,
+    } as const;
+
+    const result = plan(funds, input);
+    expect(result.funds).toHaveLength(5);
+    expect(result.funds.filter((f) => f.fund.subCategory === 'Sectoral')).toEqual([]);
+
+    // A pin is the user's call, not a pick.
+    const pinned = plan(funds, { ...input, pinnedFunds: [sectorFunds[0]] });
+    expect(pinned.funds.map((f) => f.fund.id)).toContain('bank-0');
+  });
+
+  it('cannot be talked below the history gate by a lower track-record setting', () => {
+    // Three years old and the best returns in the class. The setting raises the
+    // bar; the five-year gate on picked funds is not the user's to lower.
+    const young = eligible('young', {
+      category: 'Equity',
+      subCategory: 'Large Cap Fund',
+      fundHouse: 'Young House',
+      inceptionDate: '2023-01-01',
+      returns: { oneYear: 40, threeYear: 40 },
+    });
+    const funds = [...universe(), young];
+    const picks = (minTrackRecordYears: number) =>
+      plan(funds, {
+        totalAmount: 500_000,
+        maxRisk: 'Very High',
+        allocation: { equity: 100 },
+        fundCount: 4,
+        minTrackRecordYears,
+      }).funds.map((f) => f.fund.id);
+
+    expect(picks(0)).not.toContain('young');
+    expect(picks(0)).toEqual(picks(3));
+  });
+
   it('excludes funds without the requested track record', () => {
     const funds = [
       eligible('old', { category: 'Equity', subCategory: 'Large Cap Fund', fundHouse: 'A' }, 15),

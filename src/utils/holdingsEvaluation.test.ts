@@ -445,6 +445,25 @@ describe('evaluatePortfolio — holding verdicts', () => {
     expect(result.holdings[0].verdictReason).toMatch(/history|metrics/i);
   });
 
+  it('gives the real reason when a fund with history still cannot be placed', () => {
+    // Fully covered and fifteen years old, but alone in its sub-category. This
+    // used to read "Only 100% of the scored metrics are published".
+    const lonely = makePeer(5, { id: 'lonely', schemeCode: 8101, subCategory: 'Mid Cap Fund' });
+    const withLonely = [...universe, lonely];
+    const result = evaluatePortfolio({
+      mf: [holding({ fundId: 'lonely' })],
+      sips: [sip({ fundId: 'lonely' })],
+      universe: withLonely,
+      context: buildScoringContext(withLonely),
+      now: NOW,
+    });
+
+    expect(result.holdings[0].verdict).toBe('unjudged');
+    expect(result.holdings[0].verdictReason).toMatch(/no comparable fund in the dataset/);
+    expect(result.sips[0].verdictReason).toMatch(/no comparable fund in the dataset/);
+    expect(JSON.stringify(result)).not.toMatch(/% of the scored metrics are/);
+  });
+
   it('does not judge a row that matched no fund', () => {
     const result = evaluate([holding({ fundId: null })]);
     expect(result.holdings[0].verdict).toBe('unjudged');
@@ -554,6 +573,37 @@ describe('evaluatePortfolio — passive funds', () => {
     expect(only.verdictReason).toMatch(/not the test|meant to track/i);
     // No active alternative is offered, because that is not the comparison.
     expect(only.betterPeer).toBeNull();
+  });
+
+  it('treats a gold fund as passive although nothing in its name says index', () => {
+    // The engine scores gold, silver and target-maturity funds as trackers.
+    // Judged here as active, the weakest of them was told to redirect.
+    const gold = [0, 1, 2].map((rank) =>
+      makeTightPeer(rank, {
+        id: `gold-${rank}`,
+        schemeCode: 7100 + rank,
+        schemeName: `House ${rank} Gold Fund Direct Growth`,
+        category: 'Commodities',
+        subCategory: 'Gold',
+        expenseRatio: 0.5 - rank / 10,
+      }),
+    );
+    const withGold = [...tightUniverse, ...gold];
+    const result = evaluatePortfolio({
+      mf: [holding({ fundId: 'gold-0', currentValue: 100_000 })],
+      sips: [sip({ fundId: 'gold-0' })],
+      universe: withGold,
+      context: buildScoringContext(withGold),
+      now: NOW,
+    });
+
+    const [only] = result.holdings;
+    expect(only.breakdown?.kind).toBe('tracker');
+    expect(only.standing).toBeLessThan(WEAK_STANDING);
+    expect(only.isPassive).toBe(true);
+    expect(only.verdict).toBe('keep');
+    expect(only.betterPeer).toBeNull();
+    expect(result.sips[0].verdict).not.toBe('redirect');
   });
 
   it('compares a tracker on cost against the same benchmark instead', () => {

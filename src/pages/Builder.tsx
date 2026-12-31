@@ -329,6 +329,11 @@ export default function Builder() {
                     ))}
                   </SelectContent>
                 </Select>
+                <p className="text-xs text-muted-foreground">
+                  Raises the bar; it cannot lower it. Funds picked for you already need 5 years of
+                  returns (3 for liquid and similar funds, 1 for index funds). Pin a younger fund to
+                  include it anyway.
+                </p>
               </div>
             </div>
 

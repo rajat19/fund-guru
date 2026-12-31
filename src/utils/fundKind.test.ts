@@ -96,14 +96,30 @@ describe('peerGroupKey', () => {
     expect(peerGroupKey(active)).toBe('Large Cap');
   });
 
-  it('groups target-maturity funds by the year they mature', () => {
-    const fund = (schemeName: string) => makeFund({ schemeName, subCategory: 'Target Maturity' });
-    expect(peerGroupKey(fund('X CRISIL IBX Gilt Index - April 2028 Fund'))).toBe(
-      'Target Maturity 2028',
+  it('groups target-maturity funds by the year they mature and the bonds they hold', () => {
+    const fund = (schemeName: string, benchmarkName: string | null) =>
+      makeFund({ schemeName, benchmarkName, subCategory: 'Target Maturity' });
+    const group = (schemeName: string, benchmarkName: string | null) =>
+      peerGroupKey(fund(schemeName, benchmarkName));
+
+    // Same year, different lender: a gilt fund and a PSU bond fund are not peers.
+    expect(group('X Gilt April 2028 Index Fund', 'CRISIL IBX Gilt Index - April 2028')).toBe(
+      'Target Maturity 2028 Gilt',
     );
-    expect(peerGroupKey(fund('Y Nifty SDL Plus PSU Bond Sep 2027 60:40 Index Fund'))).toBe(
-      'Target Maturity 2027',
+    expect(group('X G-Sec Oct 2028 Index Fund', 'Nifty G-Sec Oct 2028 Index')).toBe(
+      'Target Maturity 2028 Gilt',
     );
+    expect(group('Y SDL Apr 2028 Fund', 'Nifty SDL Plus AAA PSU Bond Apr 2028 75:25 Index')).toBe(
+      'Target Maturity 2028 PSU & corporate',
+    );
+    expect(group('Z SDL June 2028 Fund', 'Nifty SDL June 2028 Index')).toBe(
+      'Target Maturity 2028 SDL',
+    );
+    expect(group('W 2028 Fund', 'CRISIL IBX 50:50 Gilt Plus SDL Index - June 2028')).toBe(
+      'Target Maturity 2028 Gilt & SDL',
+    );
+    // No benchmark, no way to say what it holds.
+    expect(trackerGroupOf(fund('V Target Maturity 2028 Fund', null))).toBeNull();
   });
 
   it('says so when a tracker cannot be placed', () => {
@@ -126,6 +142,25 @@ describe('peerGroupKey', () => {
     expect(peerGroupKey(fund('HDFC Defence Fund Direct Growth'))).toBe('Defence theme');
     expect(peerGroupKey(fund('Kotak Manufacture in India Fund'))).toBe('Manufacturing theme');
     expect(peerGroupKey(fund('Kotak Pioneer Fund Direct Growth'))).toBe('Thematic (other)');
+    expect(peerGroupKey(fund('Axis Innovation Fund Direct Growth'))).toBe('Innovation theme');
+  });
+
+  it('reads the theme from the scheme, not from the fund house that opens its name', () => {
+    const fund = (schemeName: string, fundHouse: string) =>
+      makeFund({ schemeName, fundHouse, subCategory: 'Thematic' });
+
+    expect(
+      peerGroupKey(fund('Bank of India Consumption Fund', 'Bank of India Mutual Fund')),
+    ).toBe('Consumption theme');
+    expect(peerGroupKey(fund('Quantum Ethical Fund', 'Quantum Mutual Fund'))).toBe(
+      'Thematic (other)',
+    );
+    // The house name is only dropped where it leads; a quant fund is still one.
+    expect(peerGroupKey(fund('Quant Quantamental Fund', 'Quant Mutual Fund'))).toBe(
+      'Quant & Factor theme',
+    );
+    // House and scheme do not always open the same way.
+    expect(peerGroupKey(fund('Kotak MNC Fund', 'Kotak Mahindra Mutual Fund'))).toBe('MNC theme');
   });
 
   it('keeps locked-in schemes out of the open-ended group, except ELSS', () => {

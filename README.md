@@ -54,7 +54,7 @@ correlations of +0.22, −0.35 and +0.10 on the same data):
 
 | Signal | Equity weight | What it is |
 | --- | --- | --- |
-| Consistency | 0.50 | The fund's standing against its peers in each of three **non-overlapping** periods — the last year, years 2–3 back, years 4–5 back — averaged. The periods are derived from the 1Y/3Y/5Y returns the feed already carries, and are close to independent of each other, so this is three readings rather than one number counted three times. One huge year cannot carry it. |
+| Consistency | 0.50 | The fund's standing against its peers in each of three **non-overlapping** periods — the last year, years 2–3 back, years 4–5 back — averaged. The periods are derived from the 1Y/3Y/5Y returns the feed already carries, and are close to independent of each other, so this is three readings rather than one number counted three times. One huge year cannot carry it. A fund needs at least two of the three periods for the signal to exist — one period is the single trailing return it is there to avoid — and each missing period leaves a third of the weight unmeasured, which shrinks the score toward 50 like any other gap. |
 | Cost | 0.30 | Expense ratio, lower is better. The only input known in advance. |
 | Volatility | 0.20 | Standard deviation, lower is better. Scored separately because a return ranking is partly a ranking of risk taken (+0.42 rank correlation between return and volatility inside a peer group). |
 
@@ -87,7 +87,7 @@ small — and they sit in one table in the code so they can be argued with.
 | Gate | Equity | Hybrid | Debt | Cash-like | Tracker |
 | --- | --- | --- | --- | --- | --- |
 | Return history | 5 years | 5 years | 5 years | 3 years | 1 year |
-| Assets (₹ cr), when known | ≥ 500 | ≥ 500 | ≥ 500 | ≥ 1,000 | ≥ 100 |
+| Assets (₹ cr), when known (the feed's 0 is read as unknown) | ≥ 500 | ≥ 500 | ≥ 500 | ≥ 1,000 | ≥ 100 |
 | Not in the costliest quarter of its peers | ✓ | ✓ | | | |
 | Not below the peer median in all three periods | ✓ | | | | |
 | Did not trail the index fund you could have bought | ✓ | | | | |
@@ -105,10 +105,9 @@ dataset — Nifty 100 for Large Cap, Nifty Midcap 150, Nifty Smallcap 250, Nifty
 Multi Cap, ELSS and Value, and the Bank, IT and Pharma indices for those sectors. It is thin (one to
 three trackers have 5Y history on each index) and is the strongest stance in the model.
 
-On the September 2026 dataset 669 of 1,553 funds pass every gate. The floors on assets and history do
-most of the work: 494 funds are under their asset floor and 250 have under five years of returns.
+On the September 2026 dataset 655 of 1,553 funds pass every gate. The floors on assets and history do
+most of the work: 479 funds are under their asset floor and 251 have under five years of returns.
 
-### Peer groups
 ### Peer groups
 
 A percentile only means something among funds doing the same job, and the feed's sub-category is not
@@ -119,7 +118,8 @@ that group. Measured on the September 2026 dataset (1,553 funds):
 - **Sectoral** is four unrelated sectors. Which sector a fund sits in explained 72–81% of the variance
   in its 1Y/3Y/5Y return and about half of its score, so the ranking was a sector-momentum table.
 - **Target Maturity** returns are set by the maturity year (rank correlation −0.85 with 1Y return); the
-  top ten were nine 2027 funds and one 2026 fund.
+  top ten were nine 2027 funds and one 2026 fund. Within a year they are set by who the fund lends
+  to: grouped by year alone, all six gilt funds maturing in 2027 sat in the bottom 12 of 28.
 
 So `peerGroupKey()` in `src/utils/fundKind.ts` builds the group from what the fund does:
 
@@ -127,15 +127,15 @@ So `peerGroupKey()` in `src/utils/fundKind.ts` builds the group from what the fu
 | --- | --- | --- |
 | Index fund, ETF, ETF FoF | Funds on the same index | Name (`isPassive`), grouped by normalised `benchmarkName` |
 | Gold, Silver | The same commodity | Sub-category |
-| Target Maturity | The same maturity year | Year in the scheme name |
+| Target Maturity | The same maturity year and bond type (gilt, SDL, gilt & SDL, PSU & corporate) | Year in the scheme name, bond type from keywords in `benchmarkName`. Not the exact index: there are 73 indices for 89 funds |
 | Sectoral | The same sector | Largest weight in `sectors.equitySectors` |
-| Thematic | The same theme | Keyword table on the scheme name — crude, see Known limitations |
+| Thematic | The same theme; nothing, and so no score, when no theme is recognised | Keyword table on the scheme name with the fund house's leading words removed — crude, see Known limitations |
 | Fund of funds (allocation) | Other FoFs filed under the same sub-category | "FoF" in the name, and not a tracker |
 | Locked-in scheme outside ELSS | Other locked-in schemes in the sub-category | `lockInMonths` |
 | Everything else | Active funds in the sub-category | — |
 
-The cost is smaller groups: 182 funds now sit in a group of fewer than five, where the confidence
-shrinkage below pulls them toward 50, and 60 are alone and unranked.
+The cost is smaller groups: 230 funds now sit in a group of fewer than five, where the confidence
+shrinkage below pulls them toward 50, and 83 of those have no peer at all and are unranked.
 
 ### Trackers are scored on tracking and cost
 
@@ -147,13 +147,15 @@ point of expense ratio — so trackers use a fixed weight set:
 
 | Metric | Weight |
 | --- | --- |
-| 3Y return vs same-index funds | 0.40 |
-| 1Y return vs same-index funds | 0.20 |
+| 3Y return vs the funds in its group | 0.40 |
+| 1Y return vs the funds in its group | 0.20 |
 | Expense ratio | 0.40 |
 
-A tracker gets no score when its benchmark is blank or when its 1Y return is more than 1.5 points
-from the median of the funds on that index — at that distance either the benchmark label is wrong or
-the tracking is. It is left out of ranked lists when fewer than three funds track its index.
+A tracker gets no score when its benchmark is blank, when it has no 1Y return to check, or when its
+1Y return is too far from the median of the funds in its group — at that distance either the benchmark
+label is wrong or the tracking is. "Too far" is 1.5 points, or 5% of that median if larger, because the
+gap scales with the return: in a year silver returned 65%, a flat 1.5 points threw out three of ten
+silver funds. It is left out of ranked lists when fewer than three funds are in its group.
 
 ### Missing data and confidence
 
@@ -173,8 +175,9 @@ confidence = coverage × min(1, peerCount / 5)
 A fully covered fund is unaffected. Peer-group size feeds in because "top third of three funds" is not
 information.
 
-Below **40% coverage**, under a year of history, or with no comparable fund, there is **no score at
-all**. It used to be a number near 50, and that was wrong in its own way: on real data 224 of 440
+Below **40% coverage**, under a year of history, with no comparable fund, or with fewer than two return
+periods where returns are part of the score, there is **no score at all** — and always a sentence
+saying which of those it was. It used to be a number near 50, and that was wrong in its own way: on real data 224 of 440
 data-poor funds carried a score above the median *measured* fund in their own peer group, so sorting
 by score put unknowns ahead of established funds that had earned a 30. "Unknown" is not "average".
 The explorer shows such a fund as "Not scored" with the reason, and sorts it last.
@@ -202,6 +205,11 @@ holding period.
 
 Give it rules, an amount, a risk ceiling, a fund count and an asset split, and it produces a concrete
 per-fund allocation.
+
+It picks only from funds that pass every screening gate, so the minimum track record setting can raise
+the bar but not lower it: an active fund still needs five years of returns (three for liquid and
+similar funds, one for index funds). Sector and thematic funds are never picked, because topping a
+sector is not a reason to hold it. Pinning a fund overrides both.
 
 Picking high-scoring funds is the easy part — that is just the existing ranking. The work is in what
 turns a *list* of good funds into a *portfolio*:
@@ -381,7 +389,9 @@ Verdicts use `measuredScore`, the weighted percentile within the fund's own peer
 shrunk for missing data. A holding that fails a screening gate — too small, too costly, too young for
 a curated list — is still judged on that standing, because "would not be shortlisted today" is a
 different question from "worth paying tax and exit load to leave". Only the alternatives offered have
-to pass the gates.
+to pass the gates. A holding the engine cannot measure is left unjudged with the engine's own reason
+— alone in its group, one year of returns, not tracking its index — rather than a generic note about
+missing data.
 
 ### Index funds are not judged on peer standing
 
@@ -392,7 +402,9 @@ Cap" — the metric misapplied.
 
 Even measured correctly, a low standing among same-index funds is a gap of a few hundredths of a point
 a year, which never justifies paying tax and exit load to move. So standing is still shown for a
-passive holding and never used to justify leaving it. What applies instead is cost: funds reporting the identical `benchmarkName` are compared on expense ratio,
+passive holding and never used to justify leaving it. "Passive" here is whatever the engine scored as
+a tracker, so gold, silver and target-maturity funds are covered although nothing in their names says
+index. What applies instead is cost: funds reporting the same benchmark are compared on expense ratio,
 which on live data surfaces things like a 0.19% Nifty 50 fund against a 0.07% one tracking the same
 index. Duplication still counts — owning the index twice is real.
 
@@ -807,8 +819,12 @@ Firebase Auth + Firestore · Vitest
 - **No fund manager tenure.** A 5Y record under a manager who left last year is noise. `fund_manager`
   is available on the feed but not yet ingested.
 - **Thematic peer groups come from a keyword table.** The feed files every theme under one label, so
-  `fundKind.ts` reads the theme from the scheme name. It leaves some funds in "Thematic (other)" and
-  several themes with too few funds to rank. The fund's own benchmark index would be the right key.
+  `fundKind.ts` reads the theme from the scheme name. Sixteen funds match no keyword and get no peer
+  group and no score, and several themes have too few funds to rank. The fund's own benchmark index
+  would be the right key.
+- **Target-maturity groups are approximate.** Funds maturing in one year are split into four bond
+  types by keyword, so a 70:30 and a 30:70 SDL and gilt mix share a group, and so do funds maturing
+  months apart.
 - **Tracking is measured against other funds, not the index.** `indexReturns` is empty in the feed, so
   a tracker's return is compared with funds on the same index rather than with the index itself.
 - **Scores are not comparable across peer groups.** A score is a position inside one group. Tracking

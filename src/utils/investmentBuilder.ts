@@ -12,6 +12,7 @@ import {
   rankFundsWithContext,
   scoreFund,
 } from '@/utils/scoringEngine';
+import { isSectorBet } from '@/utils/fundKind';
 import { overlapPercent, type HoldingsIndex } from '@/utils/overlap';
 import { toNumber } from '@/utils/number';
 import { trackRecordOf } from '@/utils/trackRecord';
@@ -463,6 +464,9 @@ export const buildPortfolio = (
     if (mode === 'sip' && !acceptsSip(fund)) return false;
     if (!withinRisk(fund, input.maxRisk)) return false;
     if (trackRecordOf(fund).years < minYears) return false;
+    // A sector or thematic fund tops its own sector, which is not a reason to
+    // hold that sector. They can be pinned; they are never picked.
+    if (isSectorBet(fund)) return false;
     return true;
   });
 
