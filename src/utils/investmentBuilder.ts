@@ -12,6 +12,7 @@ import {
   rankFundsWithContext,
   scoreFund,
 } from '@/utils/scoringEngine';
+import { isSectorBet } from '@/utils/fundKind';
 import { overlapPercent, type HoldingsIndex } from '@/utils/overlap';
 import { toNumber } from '@/utils/number';
 import { trackRecordOf } from '@/utils/trackRecord';
@@ -344,7 +345,7 @@ const selectFunds = (
 /**
  * Score a pinned fund directly.
  *
- * rankFundsWithContext deliberately drops funds with too little data to rank,
+ * rankFundsWithContext deliberately drops funds that fail a screening gate,
  * which is right for automatic selection and wrong for a pin: the user named
  * this fund, so it goes in whatever its coverage.
  */
@@ -374,7 +375,8 @@ const allocateWithinClass = (
       key: fund.id,
       // Score-weighting uses the score above a neutral 50 so a 60 does not get
       // merely 20% more than a 50 — it gets meaningfully more.
-      weight: weighting === 'score' ? Math.max(1, fund.score - 40) : 1,
+      // A pin with no score is weighted as neutral.
+      weight: weighting === 'score' ? Math.max(1, (fund.score ?? 50) - 40) : 1,
     }));
 
     const split = splitByWeight(amount, weights, roundTo);
@@ -398,8 +400,12 @@ const allocateWithinClass = (
     }
 
     // Drop the worst-scoring offender only, so one tiny share does not evict a
-    // whole class at once.
-    const drop = droppable.reduce((worst, f) => (f.score < worst.score ? f : worst));
+    // whole class at once. `droppable` is non-empty here — the empty case
+    // returned above — so its first fund is a safe starting point.
+    const drop = droppable.reduce(
+      (worst, f) => ((f.score ?? 0) < (worst.score ?? 0) ? f : worst),
+      droppable[0],
+    );
     onDrop(drop, split.get(drop.id) ?? 0);
     eligible = eligible.filter((f) => f.id !== drop.id);
   }
@@ -458,6 +464,9 @@ export const buildPortfolio = (
     if (mode === 'sip' && !acceptsSip(fund)) return false;
     if (!withinRisk(fund, input.maxRisk)) return false;
     if (trackRecordOf(fund).years < minYears) return false;
+    // A sector or thematic fund tops its own sector, which is not a reason to
+    // hold that sector. They can be pinned; they are never picked.
+    if (isSectorBet(fund)) return false;
     return true;
   });
 
@@ -614,14 +623,14 @@ export const buildPortfolio = (
       );
     }
 
-    // rankFundsWithContext drops funds without enough data to rank, which is
+    // rankFundsWithContext drops funds that fail a gate or cannot be measured, which is
     // right for a plan but must not be invisible — otherwise a class silently
     // comes back short with no explanation.
     const ranked = rankFundsWithContext(affordablePool, context);
     const excluded = affordablePool.length - ranked.length;
     if (excluded > 0 && ranked.length + classPins.length < affordableCount) {
       warnings.push(
-        `${ASSET_CLASS_LABEL[cls]}: ${excluded} of ${affordablePool.length} affordable funds were skipped for having too little data to rank.`,
+        `${ASSET_CLASS_LABEL[cls]}: ${excluded} of ${affordablePool.length} affordable funds were skipped for failing a screening gate or having too little data.`,
       );
     }
 

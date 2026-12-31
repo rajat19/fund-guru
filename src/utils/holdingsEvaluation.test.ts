@@ -338,42 +338,25 @@ describe('evaluatePortfolio — ranking', () => {
     expect(byId.get('mf-1')).toBe(3);
   });
 
-  it('ranks on the untilted standing, so a debt fund is not flattered by its risk band', () => {
+  it('does not let the riskometer band move a fund\'s standing', () => {
     /*
-     * The app's headline score multiplies by a risk factor. If ranking used it, a
-     * median liquid fund would outrank a median small-cap fund purely for being
-     * lower risk — an exposure the user chose deliberately.
+     * The score used to be multiplied by a risk factor, which marked every
+     * small-cap holding down and every liquid holding up — an exposure the user
+     * chose deliberately. Risk is a filter now, so relabelling a whole peer
+     * group must change nothing.
      */
-    const debtUniverse = Array.from({ length: 20 }, (_, index) =>
-      makePeer(index, {
-        id: `debt-${index}`,
-        schemeCode: 2000 + index,
-        schemeName: `Debt Peer ${index} Fund Direct Growth`,
-        subCategory: 'Corporate Bond Fund',
-        category: 'Debt',
-        riskMetrics: { risk: 'Low' },
-        portfolioMetrics: { equityPercentage: 0 },
-      }),
-    );
-    const mixed = [...universe, ...debtUniverse];
-    const mixedContext = buildScoringContext(mixed);
+    const lowRisk = universe.map((fund) => ({ ...fund, riskMetrics: { risk: 'Low' as const } }));
 
-    const result = evaluatePortfolio({
-      mf: [
-        holding({ id: 'mf-1', fundId: 'peer-10', currentValue: 10_000 }),
-        holding({ id: 'mf-2', fundId: 'debt-10', currentValue: 10_000 }),
-      ],
-      sips: [],
-      universe: mixed,
-      context: mixedContext,
-      now: NOW,
-    });
+    const standingIn = (funds: MutualFund[]) =>
+      evaluatePortfolio({
+        mf: [holding({ fundId: 'peer-10', currentValue: 10_000 })],
+        sips: [],
+        universe: funds,
+        context: buildScoringContext(funds),
+        now: NOW,
+      }).holdings[0].standing;
 
-    const [equity, debt] = ['mf-1', 'mf-2'].map(
-      (id) => result.holdings.find((h) => h.holding.id === id)!,
-    );
-    // Both are mid-pack in their own sub-category, so both stand the same.
-    expect(equity.standing).toBeCloseTo(debt.standing!, 5);
+    expect(standingIn(lowRisk)).toBe(standingIn(universe));
   });
 });
 
@@ -460,6 +443,25 @@ describe('evaluatePortfolio — holding verdicts', () => {
 
     expect(result.holdings[0].verdict).toBe('unjudged');
     expect(result.holdings[0].verdictReason).toMatch(/history|metrics/i);
+  });
+
+  it('gives the real reason when a fund with history still cannot be placed', () => {
+    // Fully covered and fifteen years old, but alone in its sub-category. This
+    // used to read "Only 100% of the scored metrics are published".
+    const lonely = makePeer(5, { id: 'lonely', schemeCode: 8101, subCategory: 'Mid Cap Fund' });
+    const withLonely = [...universe, lonely];
+    const result = evaluatePortfolio({
+      mf: [holding({ fundId: 'lonely' })],
+      sips: [sip({ fundId: 'lonely' })],
+      universe: withLonely,
+      context: buildScoringContext(withLonely),
+      now: NOW,
+    });
+
+    expect(result.holdings[0].verdict).toBe('unjudged');
+    expect(result.holdings[0].verdictReason).toMatch(/no comparable fund in the dataset/);
+    expect(result.sips[0].verdictReason).toMatch(/no comparable fund in the dataset/);
+    expect(JSON.stringify(result)).not.toMatch(/% of the scored metrics are/);
   });
 
   it('does not judge a row that matched no fund', () => {
@@ -571,6 +573,37 @@ describe('evaluatePortfolio — passive funds', () => {
     expect(only.verdictReason).toMatch(/not the test|meant to track/i);
     // No active alternative is offered, because that is not the comparison.
     expect(only.betterPeer).toBeNull();
+  });
+
+  it('treats a gold fund as passive although nothing in its name says index', () => {
+    // The engine scores gold, silver and target-maturity funds as trackers.
+    // Judged here as active, the weakest of them was told to redirect.
+    const gold = [0, 1, 2].map((rank) =>
+      makeTightPeer(rank, {
+        id: `gold-${rank}`,
+        schemeCode: 7100 + rank,
+        schemeName: `House ${rank} Gold Fund Direct Growth`,
+        category: 'Commodities',
+        subCategory: 'Gold',
+        expenseRatio: 0.5 - rank / 10,
+      }),
+    );
+    const withGold = [...tightUniverse, ...gold];
+    const result = evaluatePortfolio({
+      mf: [holding({ fundId: 'gold-0', currentValue: 100_000 })],
+      sips: [sip({ fundId: 'gold-0' })],
+      universe: withGold,
+      context: buildScoringContext(withGold),
+      now: NOW,
+    });
+
+    const [only] = result.holdings;
+    expect(only.breakdown?.kind).toBe('tracker');
+    expect(only.standing).toBeLessThan(WEAK_STANDING);
+    expect(only.isPassive).toBe(true);
+    expect(only.verdict).toBe('keep');
+    expect(only.betterPeer).toBeNull();
+    expect(result.sips[0].verdict).not.toBe('redirect');
   });
 
   it('compares a tracker on cost against the same benchmark instead', () => {

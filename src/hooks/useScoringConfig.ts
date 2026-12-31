@@ -13,9 +13,21 @@ export const useScoringConfig = () => {
     queryFn: async () => {
       const docRef = doc(db, CONFIG_DOC_PATH);
       const docSnap = await getDoc(docRef);
-      if (docSnap.exists()) {
-        // Merge with defaultWeights to ensure any missing new keys have a fallback
-        return { ...defaultWeights, ...(docSnap.data() as Partial<ScoringWeights>) };
+      // A document saved before the three-signal model has other keys (and a
+      // `consistency` that meant something else), so it is only used when it
+      // has every key the engine now reads.
+      const stored = docSnap.exists() ? (docSnap.data() as Partial<ScoringWeights>) : null;
+      if (
+        stored &&
+        Number.isFinite(stored.consistency) &&
+        Number.isFinite(stored.cost) &&
+        Number.isFinite(stored.volatility)
+      ) {
+        return {
+          consistency: stored.consistency as number,
+          cost: stored.cost as number,
+          volatility: stored.volatility as number,
+        };
       }
       return defaultWeights;
     },

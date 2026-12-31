@@ -329,6 +329,11 @@ export default function Builder() {
                     ))}
                   </SelectContent>
                 </Select>
+                <p className="text-xs text-muted-foreground">
+                  Raises the bar; it cannot lower it. Funds picked for you already need 5 years of
+                  returns (3 for liquid and similar funds, 1 for index funds). Pin a younger fund to
+                  include it anyway.
+                </p>
               </div>
             </div>
 
@@ -550,7 +555,7 @@ export default function Builder() {
                                   <span className="text-primary font-medium">Pinned · </span>
                                 )}
                                 {label.house} · {fund.subCategory} · score{' '}
-                                {fund.score.toFixed(0)}
+                                {fund.score != null ? fund.score.toFixed(0) : 'n/a'}
                                 {fund.minInvestment != null && (
                                   <> · min {formatCurrency(fund.minInvestment)}</>
                                 )}

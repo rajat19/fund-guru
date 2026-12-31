@@ -3,57 +3,44 @@ import {
   buildScoringContext,
   calculateFundScore,
   defaultWeights,
+  describeStrengths,
   peerGroupKey,
   percentileRank,
   rankFunds,
   scoreFund,
   shortlistFunds,
-  type ScoringWeights,
 } from '@/utils/scoringEngine';
-import { makeFund, makePeerGroup } from '@/utils/__fixtures__/fund';
+import { MutualFund } from '@/types/mutualFund';
+import { makeFund, returnsFromPeriods } from '@/utils/__fixtures__/fund';
 
-/** Isolates a single metric so assertions are not diluted by the other ten. */
-const onlyWeight = (overrides: Partial<ScoringWeights>): ScoringWeights => ({
-  returns: { sixMonth: 0, oneYear: 0, threeYear: 0, fiveYear: 0 },
-  expenseRatio: 0,
-  sharpeRatio: 0,
-  sortinoRatio: 0,
-  alpha: 0,
-  informationRatio: 0,
-  categoryOutperformance: 0,
-  consistency: 0,
-  riskAdjustment: 0,
-  ...overrides,
-});
+type Overrides = Parameters<typeof makeFund>[0];
 
 /**
- * A fund with every scored metric populated, so it clears the coverage gate.
+ * An active equity fund that clears every gate.
  *
- * Tests about ranking or shortlisting need this: a fixture carrying only
- * `returns.oneYear` has ~10% coverage and is deliberately excluded from curated
- * rankings, which would make those tests fail for the wrong reason. `base`
- * shifts every metric together so relative order is easy to reason about.
+ * Funds built from this are ordered by `base` in the two recent periods and in
+ * reverse in the earliest one. That keeps the overall order by `base` while
+ * making sure no fund trails its peers in all three periods — which would
+ * screen it out as a persistent laggard and fail tests for the wrong reason.
  */
-const makeCoveredFund = (
-  id: string,
-  base: number,
-  overrides: Parameters<typeof makeFund>[0] = {},
-) =>
+const covered = (id: string, base: number, overrides: Overrides = {}): MutualFund =>
   makeFund({
     id,
     schemeName: `${id} Fund`,
-    expenseRatio: 2 - base / 50,
-    returns: { sixMonth: base / 2, oneYear: base, threeYear: base, fiveYear: base },
-    ratios: {
-      sharpeRatio: base / 15,
-      sortinoRatio: base / 12,
-      alpha: base / 6,
-      informationRatio: base / 20,
-    },
-    categoryReturns: { cat1y: 12, cat3y: 11, cat5y: 10 },
-    rankings: { rank1y: 100 - base, rank3y: 100 - base, rank5y: 100 - base },
+    subCategory: 'Flexi Cap',
+    aum: 5000,
+    expenseRatio: 1,
+    returns: returnsFromPeriods(base, base, 30 - base),
+    ratios: { standardDeviation: 15 },
     ...overrides,
   });
+
+/** Eight covered funds, so peer-group size never limits confidence. */
+const field = (overrides: Overrides = {}): MutualFund[] =>
+  [10, 11, 12, 13, 14, 15, 16, 17].map((base) => covered(`field-${base}`, base, overrides));
+
+const scoreIn = (fund: MutualFund, peers: MutualFund[]) =>
+  scoreFund(fund, buildScoringContext([fund, ...peers]));
 
 describe('percentileRank', () => {
   it('returns 50 for a degenerate distribution', () => {
@@ -73,9 +60,9 @@ describe('percentileRank', () => {
 
   it('is monotonic in the value', () => {
     const sorted = [10, 20, 30, 40, 50];
-    const ranks = sorted.map((v) => percentileRank(sorted, v));
+    const ranks = [5, 15, 25, 35, 45, 55].map((v) => percentileRank(sorted, v));
     for (let i = 1; i < ranks.length; i++) {
-      expect(ranks[i]).toBeGreaterThan(ranks[i - 1]);
+      expect(ranks[i]).toBeGreaterThanOrEqual(ranks[i - 1]);
     }
   });
 });
@@ -92,443 +79,672 @@ describe('peerGroupKey', () => {
   });
 });
 
-describe('risk tilt', () => {
-  // This is the bug the previous implementation had: riskAdjustment was applied
-  // as `1 + w * (multiplier - 1)` with w = 0.02, producing a 0.2% swing where
-  // +/-10% was intended, which made risk effectively absent from the score.
-  const tiltFor = (risk: 'Low' | 'Moderate' | 'High' | 'Very High') => {
-    // Six peers so peer-group size does not cap confidence, and a single
-    // weighted metric so the tilt is the only other thing moving the score.
-    const peers = [10, 12, 14, 18, 20, 22].map((v, i) =>
-      makeFund({ id: `peer-${i}`, returns: { oneYear: v } }),
-    );
-    const target = makeFund({ id: 'target', returns: { oneYear: 15 }, riskMetrics: { risk } });
-    const weights = onlyWeight({
-      returns: { sixMonth: 0, oneYear: 1, threeYear: 0, fiveYear: 0 },
-      riskAdjustment: 0.1,
-    });
-    const context = buildScoringContext([...peers, target], weights);
-    return scoreFund(target, context);
-  };
-
-  it('actually moves the score, by the configured magnitude', () => {
-    const low = tiltFor('Low');
-    // measuredScore is the pre-tilt, pre-shrink percentile. With full coverage
-    // on the only weighted metric, a 0.1 tilt at +1 must move the score by a
-    // full 10%, not a rounding error.
-    expect(low.score).toBeCloseTo(low.measuredScore * 1.1, 4);
-  });
-
-  it('orders the four buckets and distinguishes Very High from High', () => {
-    const scores = (['Low', 'Moderate', 'High', 'Very High'] as const).map((r) => tiltFor(r).score);
-    expect(scores[0]).toBeGreaterThan(scores[1]);
-    expect(scores[1]).toBeGreaterThan(scores[2]);
-    // The old ternary had no 'Very High' branch, so it collapsed onto 'High'.
-    expect(scores[2]).toBeGreaterThan(scores[3]);
-  });
-
-  it('is a no-op when riskAdjustment is zero', () => {
-    const funds = [10, 12, 14, 16, 18].map((v, i) =>
-      makeFund({ id: `peer-${i}`, returns: { oneYear: v } }),
-    );
-    const target = makeFund({
-      id: 'target',
-      returns: { oneYear: 20 },
-      riskMetrics: { risk: 'Very High' },
-    });
-    const weights = onlyWeight({
-      returns: { sixMonth: 0, oneYear: 1, threeYear: 0, fiveYear: 0 },
-      riskAdjustment: 0,
-    });
-    const breakdown = scoreFund(target, buildScoringContext([...funds, target], weights));
-    expect(breakdown.score).toBeCloseTo(breakdown.measuredScore, 6);
+describe('default weights', () => {
+  it('sum to 1, so a weight of 0.3 means 30% of the score', () => {
+    const total = Object.values(defaultWeights).reduce((sum, w) => sum + w, 0);
+    expect(total).toBeCloseTo(1, 10);
   });
 });
 
-describe('percentile normalisation', () => {
-  it('does not let a large-magnitude metric dominate a small-magnitude one', () => {
-    // Fund A wins on 1Y return by a huge absolute margin; Fund B wins on Sharpe
-    // by a small one. With equal weights the two should offset, which is exactly
-    // what raw-value summing got wrong (returns ~20 vs Sharpe ~1).
-    const a = makeFund({ id: 'a', returns: { oneYear: 60 }, ratios: { sharpeRatio: 0.5 } });
-    const b = makeFund({ id: 'b', returns: { oneYear: 5 }, ratios: { sharpeRatio: 2.0 } });
+describe('consistency', () => {
+  it('reads three non-overlapping periods back out of the 1Y/3Y/5Y returns', () => {
+    const fund = covered('target', 0, { returns: returnsFromPeriods(4, 15, 9) });
+    const { periods } = scoreIn(fund, field());
 
-    const weights = onlyWeight({
-      returns: { sixMonth: 0, oneYear: 0.5, threeYear: 0, fiveYear: 0 },
-      sharpeRatio: 0.5,
-    });
-
-    const context = buildScoringContext([a, b], weights);
-    expect(scoreFund(a, context).score).toBeCloseTo(scoreFund(b, context).score, 4);
+    expect(periods.map((p) => p.label)).toEqual(['Last year', 'Years 2-3 back', 'Years 4-5 back']);
+    expect(periods[0].annualisedReturn).toBeCloseTo(4, 6);
+    expect(periods[1].annualisedReturn).toBeCloseTo(15, 6);
+    expect(periods[2].annualisedReturn).toBeCloseTo(9, 6);
   });
 
-  it('scores funds relative to their own sub-category, not the whole universe', () => {
-    // A liquid fund returning 7% should beat its 6% peers even though every
-    // small-cap fund in the universe returns far more.
-    const liquid = makePeerGroup(
-      [6, 6.2, 7],
-      (fund, value) => {
-        fund.returns.oneYear = value;
-      },
-      'Liquid Fund',
-    );
-    const smallCap = makePeerGroup(
-      [30, 35, 40],
-      (fund, value) => {
-        fund.returns.oneYear = value;
-      },
-      'Small Cap Fund',
-    );
-    smallCap.forEach((fund, i) => (fund.id = `sc-${i}`));
+  it('uses the periods a younger fund does have, at the weight they have earned', () => {
+    const young = covered('young', 0, { returns: { oneYear: 20, threeYear: 20 } });
+    const breakdown = scoreIn(young, field());
 
-    const weights = onlyWeight({
-      returns: { sixMonth: 0, oneYear: 1, threeYear: 0, fiveYear: 0 },
-    });
-    const context = buildScoringContext([...liquid, ...smallCap], weights);
-
-    const bestLiquid = scoreFund(liquid[2], context);
-    const worstSmallCap = scoreFund(smallCap[0], context);
-
-    expect(bestLiquid.peerGroup).toBe('Liquid Fund');
-    expect(bestLiquid.score).toBeGreaterThan(worstSmallCap.score);
+    expect(breakdown.periods).toHaveLength(2);
+    expect(breakdown.percentiles.consistency).toBeGreaterThan(80);
+    // Two of three periods back two thirds of the 0.5 consistency weight; cost
+    // and volatility are whole. A short history must not look like a full one.
+    expect(breakdown.coverage).toBeCloseTo(0.5 * (2 / 3) + 0.5, 6);
+    expect(breakdown.score).toBeLessThan(breakdown.measuredScore);
   });
 
-  it('inverts expense ratio so cheaper scores higher', () => {
-    const cheap = makeFund({ id: 'cheap', expenseRatio: 0.2 });
-    const dear = makeFund({ id: 'dear', expenseRatio: 2.0 });
+  it('does not treat a single period as consistency', () => {
+    // One return is the trailing number the signal exists to avoid leaning on.
+    // Judged on it, a fund with one bad year was placed in the bottom 4% of its
+    // peers at 80% coverage.
+    const oneYearOld = covered('one-year', 0, { returns: { oneYear: 1 } });
+    const breakdown = scoreIn(oneYearOld, field());
 
-    const weights = onlyWeight({ expenseRatio: 1 });
-    const context = buildScoringContext([cheap, dear], weights);
+    expect(breakdown.periods).toHaveLength(1);
+    expect(breakdown.percentiles.consistency).toBeUndefined();
+    expect(breakdown.hasSufficientData).toBe(false);
+    expect(breakdown.score).toBeNull();
+    expect(breakdown.exclusions[0]).toMatch(/fewer than two periods/);
+  });
 
-    expect(scoreFund(cheap, context).score).toBeGreaterThan(scoreFund(dear, context).score);
+  it('does not let one strong year carry a fund', () => {
+    // The trailing 5Y number prefers the fund with one huge year. Standing in
+    // each period separately prefers the one that was ahead every time.
+    const steady = covered('steady', 0, { returns: returnsFromPeriods(12, 12, 12) });
+    const oneHit = covered('one-hit', 0, { returns: returnsFromPeriods(80, 2, 2) });
+    const others = [8, 9, 10, 11].map((r) =>
+      covered(`other-${r}`, 0, { returns: returnsFromPeriods(r, r, r) }),
+    );
+    const context = buildScoringContext([steady, oneHit, ...others]);
+
+    expect(oneHit.returns.fiveYear).toBeGreaterThan(steady.returns.fiveYear as number);
+
+    const steadyScore = scoreFund(steady, context);
+    const oneHitScore = scoreFund(oneHit, context);
+    expect(steadyScore.percentiles.consistency).toBeGreaterThan(
+      oneHitScore.percentiles.consistency as number,
+    );
+    expect(steadyScore.score).toBeGreaterThan(oneHitScore.score as number);
+  });
+});
+
+describe('cost and volatility', () => {
+  it('scores the cheaper fund higher', () => {
+    const cheap = covered('cheap', 13, { expenseRatio: 0.2 });
+    const dear = covered('dear', 13, { expenseRatio: 1.4 });
+    const context = buildScoringContext([cheap, dear, ...field()]);
+
+    expect(scoreFund(cheap, context).percentiles.cost).toBeGreaterThan(
+      scoreFund(dear, context).percentiles.cost as number,
+    );
+    expect(scoreFund(cheap, context).score).toBeGreaterThan(scoreFund(dear, context).score as number);
+  });
+
+  it('scores the calmer fund higher', () => {
+    const calm = covered('calm', 13, { ratios: { standardDeviation: 9 } });
+    const wild = covered('wild', 13, { ratios: { standardDeviation: 24 } });
+    const context = buildScoringContext([calm, wild, ...field()]);
+
+    expect(scoreFund(calm, context).score).toBeGreaterThan(scoreFund(wild, context).score as number);
+  });
+
+  it('scores funds relative to their own peer group, not the whole universe', () => {
+    // 7% is the best liquid fund and would be the worst small cap.
+    const liquid = [5, 6, 7].map((r) =>
+      covered(`liquid-${r}`, r, { category: 'Debt', subCategory: 'Liquid', expenseRatio: 1 - r / 10 }),
+    );
+    const smallCap = [18, 22, 26].map((r) => covered(`small-${r}`, r, { subCategory: 'Small Cap' }));
+    const context = buildScoringContext([...liquid, ...smallCap]);
+
+    expect(scoreFund(liquid[2], context).measuredScore).toBeGreaterThan(
+      scoreFund(smallCap[0], context).measuredScore,
+    );
+  });
+});
+
+describe('profiles', () => {
+  it('ranks a liquid fund on cost, not on return', () => {
+    // Liquid-fund returns sit within a tenth of a point of each other; the
+    // spread is mostly the fee. So the cheap fund wins even with the lowest
+    // return, and return is not a scored signal at all.
+    const liquid = (id: string, expenseRatio: number, oneYear: number) =>
+      covered(id, 0, {
+        category: 'Debt',
+        subCategory: 'Liquid',
+        expenseRatio,
+        returns: { oneYear, threeYear: oneYear, fiveYear: oneYear },
+      });
+    const funds = [
+      liquid('cheap', 0.07, 6.4),
+      liquid('mid-1', 0.15, 6.5),
+      liquid('mid-2', 0.18, 6.5),
+      liquid('mid-3', 0.2, 6.5),
+      liquid('dear', 0.31, 6.6),
+    ];
+
+    const ranked = rankFunds(funds);
+    expect(ranked[0].id).toBe('cheap');
+    expect(ranked[ranked.length - 1].id).toBe('dear');
+    expect(ranked[0].breakdown.percentiles.consistency).toBeUndefined();
+  });
+
+  it('weighs cost above consistency for debt and the other way round for equity', () => {
+    // Same two funds, filed under equity and then under debt: one has the
+    // better record and the higher fee, the other the reverse.
+    const pair = (overrides: Overrides) => [
+      covered('record', 0, { ...overrides, expenseRatio: 1.2, returns: returnsFromPeriods(9, 9, 9) }),
+      covered('cheap', 0, { ...overrides, expenseRatio: 0.3, returns: returnsFromPeriods(7, 7, 7) }),
+    ];
+    const winner = (funds: MutualFund[]) => {
+      const context = buildScoringContext(funds);
+      const [record, cheap] = funds.map((fund) => scoreFund(fund, context).measuredScore);
+      return record > cheap ? 'record' : 'cheap';
+    };
+
+    expect(winner(pair({ category: 'Equity', subCategory: 'Flexi Cap' }))).toBe('record');
+    expect(winner(pair({ category: 'Debt', subCategory: 'Corporate Bond' }))).toBe('cheap');
+  });
+
+  it('does not move the score with the riskometer band', () => {
+    // Risk used to be a ±10% multiplier, which capped every equity fund near 85.
+    const scoreAt = (risk: 'Low' | 'Very High') =>
+      scoreIn(covered('target', 20, { riskMetrics: { risk } }), field()).score;
+
+    expect(scoreAt('Very High')).toBe(scoreAt('Low'));
   });
 });
 
 describe('missing data', () => {
-  /** Enough peers that peer-group size stops limiting confidence. */
-  const padPeers = (count = 6, subCategory = 'Large Cap Fund') =>
-    Array.from({ length: count }, (_, i) =>
-      makeFund({
-        id: `pad-${i}-${subCategory}`,
-        subCategory,
-        returns: { oneYear: i, fiveYear: i },
-        expenseRatio: 1 + i / 10,
-      }),
-    );
+  it('gives no score to a fund with too little data, rather than a neutral one', () => {
+    // This is the brand-new FoF with nothing but a rock-bottom expense ratio.
+    // Scored on what it has it looks perfect; shrunk toward 50 it sorted above
+    // established funds that had earned a 30. Neither is honest.
+    const thin = makeFund({ id: 'thin', subCategory: 'Flexi Cap', expenseRatio: 0.06 });
+    const breakdown = scoreIn(thin, field());
 
-  it('reports coverage without dropping the metrics it does have', () => {
-    const young = makeFund({ id: 'young', returns: { oneYear: 30 } });
-    const weights = onlyWeight({
-      returns: { sixMonth: 0, oneYear: 0.5, threeYear: 0, fiveYear: 0.5 },
-    });
-    const context = buildScoringContext([young, ...padPeers()], weights);
-    const breakdown = scoreFund(young, context);
-
-    expect(breakdown.percentiles.oneYear).toBeDefined();
-    expect(breakdown.percentiles.fiveYear).toBeUndefined();
-    expect(breakdown.coverage).toBeCloseTo(0.5, 6);
-    // Judged top of its peer group on the metric it has...
-    expect(breakdown.measuredScore).toBeGreaterThan(80);
-  });
-
-  it('shrinks the score toward neutral in proportion to missing data', () => {
-    // This is the bug the shrinkage fixes. A brand-new passive FoF with no
-    // return history but a rock-bottom expense ratio was scoring ~98 off that
-    // single metric and topping the rankings — less data produced a better
-    // score, because the metrics that would drag it down were not counted.
-    const thin = makeFund({ id: 'thin', expenseRatio: 0.06 });
-    const context = buildScoringContext([thin, ...padPeers()], defaultWeights);
-    const breakdown = scoreFund(thin, context);
-
-    // Top of its peer group on the one metric it has.
     expect(breakdown.measuredScore).toBeGreaterThan(90);
-    // But the score that ranks it is nowhere near that.
-    expect(breakdown.score).toBeLessThan(60);
-    expect(breakdown.coverage).toBeLessThan(0.2);
+    expect(breakdown.coverage).toBeCloseTo(0.3, 6);
+    expect(breakdown.hasSufficientData).toBe(false);
+    expect(breakdown.score).toBeNull();
+    // One reason for being unmeasurable, the most basic one, and always first.
+    expect(breakdown.exclusions[0]).toBe('Under 1 year of history');
   });
 
-  it('leaves a fully covered fund essentially unshrunk', () => {
-    const complete = makeFund({
-      id: 'complete',
-      expenseRatio: 0.3,
-      returns: { sixMonth: 9, oneYear: 25, threeYear: 20, fiveYear: 18 },
-      ratios: { sharpeRatio: 2, sortinoRatio: 2.5, alpha: 5, informationRatio: 1.2 },
-      categoryReturns: { cat1y: 12, cat3y: 11, cat5y: 10 },
-      rankings: { rank1y: 2, rank3y: 3, rank5y: 2 },
-      riskMetrics: { risk: 'Moderate' },
+  it('says how little data there is when that is what is missing', () => {
+    // Three years of returns and nothing else: two thirds of the consistency
+    // weight, and neither cost nor volatility.
+    const bare = makeFund({
+      id: 'bare',
+      subCategory: 'Flexi Cap',
+      returns: { oneYear: 12, threeYear: 12 },
     });
+    const breakdown = scoreIn(bare, field());
 
-    const weights = { ...defaultWeights, riskAdjustment: 0 };
-    const context = buildScoringContext([complete, ...padPeers()], weights);
-    const breakdown = scoreFund(complete, context);
+    expect(breakdown.score).toBeNull();
+    expect(breakdown.exclusions[0]).toBe('Only 33% of the scored data is published for it');
+  });
+
+  it('shrinks the score toward neutral for the signals it lacks', () => {
+    const noVolatility = covered('target', 25, { ratios: {} });
+    const breakdown = scoreIn(noVolatility, field());
+
+    expect(breakdown.percentiles.volatility).toBeUndefined();
+    expect(breakdown.coverage).toBeCloseTo(0.8, 6);
+    expect(breakdown.score).toBeCloseTo(breakdown.measuredScore * 0.8 + 50 * 0.2, 1);
+  });
+
+  it('leaves a fully covered fund unshrunk', () => {
+    const breakdown = scoreIn(covered('target', 25), field());
 
     expect(breakdown.coverage).toBe(1);
     expect(breakdown.confidence).toBe(1);
     expect(breakdown.score).toBeCloseTo(breakdown.measuredScore, 4);
   });
 
-  it('ranks a well-covered good fund above a thin-data one that looks perfect', () => {
-    // The exact inversion seen in the UI: FoFs with only an expense ratio
-    // outranking funds with a full decade of top-quartile results.
-    const thin = makeFund({ id: 'thin', expenseRatio: 0.05 });
-    const solid = makeFund({
-      id: 'solid',
-      expenseRatio: 0.6,
-      returns: { sixMonth: 8, oneYear: 22, threeYear: 19, fiveYear: 17 },
-      ratios: { sharpeRatio: 1.8, sortinoRatio: 2.2, alpha: 4, informationRatio: 1.1 },
-      categoryReturns: { cat1y: 14, cat3y: 12, cat5y: 11 },
-      rankings: { rank1y: 3, rank3y: 4, rank5y: 3 },
-    });
-
-    const ranked = rankFunds(
-      [thin, solid, ...padPeers()],
-      [thin, solid, ...padPeers()],
-      defaultWeights,
-      { includeInsufficientData: true },
-    );
-
-    const thinRank = ranked.find((f) => f.id === 'thin')!.rank;
-    const solidRank = ranked.find((f) => f.id === 'solid')!.rank;
-    expect(solidRank).toBeLessThan(thinRank);
-  });
-
-  it('reports zero coverage and a neutral score when nothing is available', () => {
-    const empty = makeFund({ id: 'empty' });
-    const context = buildScoringContext([empty, ...padPeers()], {
-      ...defaultWeights,
-      riskAdjustment: 0,
-    });
-    const breakdown = scoreFund(empty, context);
+  it('reports zero coverage when nothing is available', () => {
+    const breakdown = scoreIn(makeFund({ id: 'empty', subCategory: 'Flexi Cap' }), field());
 
     expect(breakdown.coverage).toBe(0);
-    // Neutral, not zero — we know nothing, which is not the same as "bad".
-    expect(breakdown.score).toBe(50);
-    expect(breakdown.hasSufficientData).toBe(false);
+    expect(breakdown.measuredScore).toBe(50);
+    expect(breakdown.score).toBeNull();
   });
 
   it('reduces confidence when the peer group is too small to be meaningful', () => {
-    // "Top third of three funds" is not information.
-    const a = makeFund({ id: 'a', subCategory: 'Tiny Niche', returns: { oneYear: 30 } });
-    const b = makeFund({ id: 'b', subCategory: 'Tiny Niche', returns: { oneYear: 5 } });
+    const trio = [10, 12, 14].map((base) => covered(`trio-${base}`, base));
+    const breakdown = scoreFund(trio[2], buildScoringContext(trio));
 
-    const context = buildScoringContext([a, b], onlyWeight({
-      returns: { sixMonth: 0, oneYear: 1, threeYear: 0, fiveYear: 0 },
-    }));
-    const breakdown = scoreFund(a, context);
-
-    expect(breakdown.peerCount).toBe(2);
-    expect(breakdown.confidence).toBeLessThan(1);
+    expect(breakdown.confidence).toBeCloseTo(0.6, 6);
     expect(breakdown.score).toBeLessThan(breakdown.measuredScore);
   });
 
-  it('excludes insufficient-data funds from curated rankings by default', () => {
-    const thin = makeFund({ id: 'thin', expenseRatio: 0.05 });
-    const universe = [thin, ...padPeers()];
+  it('sorts unscored funds last, not into the middle', () => {
+    const thin = makeFund({ id: 'thin', subCategory: 'Flexi Cap', expenseRatio: 0.06 });
+    const all = [thin, ...field()];
+    const ranked = rankFunds(all, all, defaultWeights, { includeInsufficientData: true });
 
-    expect(rankFunds(universe, universe, defaultWeights).map((f) => f.id)).not.toContain('thin');
-    expect(
-      rankFunds(universe, universe, defaultWeights, { includeInsufficientData: true }).map(
-        (f) => f.id,
-      ),
-    ).toContain('thin');
-  });
-
-  it('keeps shortlists free of unrankable funds', () => {
-    const thin = makeFund({
-      id: 'thin',
-      expenseRatio: 0.05,
-      riskMetrics: { risk: 'Very High' },
-    });
-    const universe = [thin, ...padPeers()];
-
-    expect(shortlistFunds(universe, 'Very High', 10).map((f) => f.id)).not.toContain('thin');
+    expect(ranked[ranked.length - 1].id).toBe('thin');
   });
 
   it('treats NaN as missing', () => {
-    const nan = makeFund({ id: 'nan', returns: { oneYear: Number.NaN } });
-    const good = makeFund({ id: 'good', returns: { oneYear: 12 } });
-
-    const weights = onlyWeight({
-      returns: { sixMonth: 0, oneYear: 1, threeYear: 0, fiveYear: 0 },
-    });
-    const context = buildScoringContext([nan, good], weights);
-
-    expect(scoreFund(nan, context).percentiles.oneYear).toBeUndefined();
-    expect(scoreFund(good, context).percentiles.oneYear).toBeDefined();
+    const broken = covered('broken', 20, { expenseRatio: Number.NaN });
+    expect(scoreIn(broken, field()).percentiles.cost).toBeUndefined();
   });
 
   it('compares numeric strings from the feed numerically', () => {
-    // Regression guard: the feed emits some metrics as strings, and a string
-    // reaching the percentile comparison would sort lexically ('9' > '10').
-    const nine = makeFund({ id: 'nine', expenseRatio: '9' as unknown as number });
-    const ten = makeFund({ id: 'ten', expenseRatio: '10' as unknown as number });
+    // As strings "9" sorts above "10". As numbers 9% is the cheaper fund.
+    const nine = covered('nine', 13, { expenseRatio: '9' as unknown as number });
+    const ten = covered('ten', 13, { expenseRatio: '10' as unknown as number });
+    const context = buildScoringContext([nine, ten, ...field()]);
 
-    const context = buildScoringContext([nine, ten], onlyWeight({ expenseRatio: 1 }));
-
-    // Lower expense is better, so 9 must outrank 10.
-    expect(scoreFund(nine, context).score).toBeGreaterThan(scoreFund(ten, context).score);
+    expect(scoreFund(nine, context).percentiles.cost).toBeGreaterThan(
+      scoreFund(ten, context).percentiles.cost as number,
+    );
   });
 
   it('treats non-numeric strings as missing rather than scoring them', () => {
-    const bad = makeFund({ id: 'bad', returns: { oneYear: 'NA' as unknown as number } });
-    const context = buildScoringContext(
-      [bad],
-      onlyWeight({ returns: { sixMonth: 0, oneYear: 1, threeYear: 0, fiveYear: 0 } }),
+    const junk = covered('junk', 20, { expenseRatio: 'NA' as unknown as number });
+    expect(scoreIn(junk, field()).percentiles.cost).toBeUndefined();
+  });
+
+  it('ignores weights it does not recognise or cannot read', () => {
+    const stale = { ...defaultWeights, sharpeRatio: 5, cost: 'x' } as never;
+    const fund = covered('target', 20);
+    const breakdown = scoreFund(fund, buildScoringContext([fund, ...field()], stale));
+
+    expect(Object.keys(breakdown.percentiles).sort()).toEqual(['consistency', 'volatility']);
+    expect(breakdown.coverage).toBe(1);
+  });
+});
+
+describe('gates', () => {
+  const exclusionsOf = (fund: MutualFund, peers: MutualFund[] = field()) =>
+    scoreIn(fund, peers).exclusions;
+
+  it('passes a fund with nothing against it', () => {
+    expect(exclusionsOf(covered('target', 14))).toEqual([]);
+  });
+
+  it('keeps the score of a fund it screens out', () => {
+    // Screened out is not the same as unmeasurable: the fund is still judged
+    // against its peers, it just does not appear in a curated list.
+    const breakdown = scoreIn(covered('small', 14, { aum: 120 }), field());
+
+    expect(breakdown.exclusions).toHaveLength(1);
+    expect(breakdown.hasSufficientData).toBe(true);
+    expect(breakdown.score).not.toBeNull();
+  });
+
+  it('wants five years of returns from an equity fund', () => {
+    const young = covered('young', 0, { returns: { oneYear: 20, threeYear: 20 } });
+    expect(exclusionsOf(young)).toEqual(['Under 5 years of return history']);
+  });
+
+  it('wants only three years from a liquid fund', () => {
+    const liquid = (id: string, returns: MutualFund['returns']) =>
+      covered(id, 0, { category: 'Debt', subCategory: 'Liquid', returns });
+    const peers = [1, 2, 3, 4].map((n) =>
+      liquid(`peer-${n}`, { oneYear: 6, threeYear: 6, fiveYear: 6 }),
     );
 
-    expect(scoreFund(bad, context).percentiles.oneYear).toBeUndefined();
+    expect(exclusionsOf(liquid('three', { oneYear: 6, threeYear: 6 }), peers)).toEqual([]);
+    expect(exclusionsOf(liquid('one', { oneYear: 6 }), peers)).toEqual([
+      'Under 3 years of return history',
+    ]);
   });
-});
 
-describe('derived metrics', () => {
-  it('scores category outperformance from fund-vs-category returns', () => {
-    const beat = makeFund({
-      id: 'beat',
-      returns: { oneYear: 20, threeYear: 18 },
-      categoryReturns: { cat1y: 12, cat3y: 11 },
+  it('screens out a fund that is too small, and says how small', () => {
+    expect(exclusionsOf(covered('small', 14, { aum: 120 }))).toEqual([
+      'Assets of ₹120 cr are under the ₹500 cr floor',
+    ]);
+  });
+
+  it('does not hold an unknown AUM against a fund', () => {
+    expect(exclusionsOf(covered('unknown', 14, { aum: undefined }))).toEqual([]);
+    // The feed writes a missing size as 0, not as nothing.
+    expect(exclusionsOf(covered('zero', 14, { aum: 0 }))).toEqual([]);
+  });
+
+  it('gives thematic funds with no recognised theme no peers at all', () => {
+    // An IPO fund and an ethical fund share a label, not a strategy.
+    const strays = ['Pioneer', 'Recently Listed IPO', 'Ethical', 'Services', 'Conglomerate'].map(
+      (name, i) =>
+        covered(`stray-${i}`, 10 + i, { schemeName: `X ${name} Fund`, subCategory: 'Thematic' }),
+    );
+    const breakdown = scoreFund(strays[0], buildScoringContext(strays));
+
+    expect(breakdown.peerGroup).toBe('Thematic (other)');
+    expect(breakdown.peerCount).toBe(0);
+    expect(breakdown.periods).toEqual([]);
+    expect(breakdown.score).toBeNull();
+    expect(breakdown.exclusions[0]).toMatch(/too few funds .* to form a peer group/);
+  });
+
+  it('screens out the costliest quarter of the peer group', () => {
+    expect(exclusionsOf(covered('dear', 14, { expenseRatio: 2.5 }))).toEqual([
+      'Expense ratio of 2.50% is in the costliest quarter of Flexi Cap',
+    ]);
+  });
+
+  it('screens out a fund behind its peers in every period', () => {
+    const laggard = covered('laggard', 0, { returns: returnsFromPeriods(1, 1, 1) });
+    expect(exclusionsOf(laggard)).toEqual([
+      'Below the Flexi Cap median in each of the last three periods',
+    ]);
+  });
+
+  it('does not call a fund a laggard for one bad period', () => {
+    const uneven = covered('uneven', 0, { returns: returnsFromPeriods(1, 1, 40) });
+    expect(exclusionsOf(uneven)).toEqual([]);
+  });
+
+  it('screens out an active fund that trailed the index fund you could have bought', () => {
+    const indexFunds = [1, 2, 3].map((n) =>
+      makeFund({
+        id: `index-${n}`,
+        schemeName: `AMC ${n} Nifty 500 Index Fund`,
+        subCategory: 'Flexi Cap',
+        benchmarkName: 'NIFTY 500 Total Return Index',
+        expenseRatio: 0.2,
+        returns: { oneYear: 12, threeYear: 12, fiveYear: 12 },
+      }),
+    );
+    const peers = [...field(), ...indexFunds];
+
+    const behind = covered('behind', 0, { returns: returnsFromPeriods(20, 20, -8) });
+    const ahead = covered('ahead', 0, { returns: returnsFromPeriods(20, 20, 20) });
+
+    expect(behind.returns.fiveYear).toBeLessThan(12);
+    expect(exclusionsOf(behind, peers)).toEqual([
+      expect.stringMatching(/^5Y return of \d+\.\d% trails the NIFTY 500 index funds \(12\.0%\)$/),
+    ]);
+    expect(exclusionsOf(ahead, peers)).toEqual([]);
+  });
+
+  it('screens out a locked-in scheme and keeps it away from open-ended peers', () => {
+    const locked = covered('locked', 14, { lockInMonths: 60 });
+    const breakdown = scoreIn(locked, field());
+
+    expect(breakdown.peerGroup).toBe('Flexi Cap (lock-in)');
+    expect(breakdown.exclusions).toContain('Locked in for 60 months');
+  });
+
+  it('does not treat the ELSS lock-in as a defect', () => {
+    const elss = field({ subCategory: 'ELSS', lockInMonths: 36 });
+    expect(scoreFund(elss[3], buildScoringContext(elss)).exclusions).toEqual([]);
+  });
+
+  it('does not rank credit-risk funds', () => {
+    const creditRisk = field({ category: 'Debt', subCategory: 'Credit Risk' });
+    const { exclusions } = scoreFund(creditRisk[7], buildScoringContext(creditRisk));
+
+    expect(exclusions).toEqual([expect.stringMatching(/^Credit-risk funds are not ranked/)]);
+  });
+
+  it('screens out a debt fund yielding well above its peers', () => {
+    const bond = (id: string, yieldToMaturity: number) =>
+      covered(id, 14, {
+        category: 'Debt',
+        subCategory: 'Corporate Bond',
+        portfolioMetrics: { yieldToMaturity },
+      });
+    const peers = [1, 2, 3, 4, 5].map((n) => bond(`peer-${n}`, 7));
+
+    expect(exclusionsOf(bond('reaching', 8), peers)).toEqual([
+      expect.stringMatching(/^Yield of 8\.00% is well above the Corporate Bond median of 7\.00%/),
+    ]);
+    expect(exclusionsOf(bond('in-line', 7.3), peers)).toEqual([]);
+    // The feed reports some yields as fractions. 0.07 is not a 0.07% yield.
+    expect(exclusionsOf(bond('fraction', 0.07), peers)).toEqual([]);
+  });
+
+  it('needs a real field before ranking a sector fund', () => {
+    const banking = (id: string, base: number) =>
+      covered(id, base, {
+        subCategory: 'Sectoral',
+        sectors: { equitySectors: { Financial: 95 } },
+      });
+    const three = [10, 12, 14].map((base) => banking(`bank-${base}`, base));
+    const six = [10, 11, 12, 13, 14, 15].map((base) => banking(`bank-${base}`, base));
+
+    expect(scoreFund(three[2], buildScoringContext(three)).exclusions).toEqual([
+      'Only 3 comparable funds (Financial sector), too few for a rank to mean much',
+    ]);
+    expect(scoreFund(six[5], buildScoringContext(six)).exclusions).toEqual([]);
+  });
+
+  it('keeps screened-out funds out of a ranking unless asked for them', () => {
+    const small = covered('small', 30, { aum: 120 });
+    const all = [small, ...field()];
+
+    expect(rankFunds(all).map((fund) => fund.id)).not.toContain('small');
+    expect(
+      rankFunds(all, all, defaultWeights, { includeInsufficientData: true }).map((fund) => fund.id),
+    ).toContain('small');
+  });
+
+  it('explains a screened-out fund by its first reason', () => {
+    const all = [covered('small', 30, { aum: 120 }), ...field()];
+    const [small] = rankFunds(all.slice(0, 1), all, defaultWeights, {
+      includeInsufficientData: true,
     });
-    const lag = makeFund({
-      id: 'lag',
-      returns: { oneYear: 20, threeYear: 18 },
-      categoryReturns: { cat1y: 25, cat3y: 24 },
-    });
 
-    const weights = onlyWeight({ categoryOutperformance: 1 });
-    const context = buildScoringContext([beat, lag], weights);
-
-    expect(scoreFund(beat, context).score).toBeGreaterThan(scoreFund(lag, context).score);
-  });
-
-  it('rewards stable ranks over volatile ones', () => {
-    const steady = makeFund({ id: 'steady', rankings: { rank1y: 10, rank3y: 12, rank5y: 11 } });
-    const erratic = makeFund({ id: 'erratic', rankings: { rank1y: 1, rank3y: 90, rank5y: 45 } });
-
-    const weights = onlyWeight({ consistency: 1 });
-    const context = buildScoringContext([steady, erratic], weights);
-
-    expect(scoreFund(steady, context).score).toBeGreaterThan(scoreFund(erratic, context).score);
-  });
-
-  it('needs at least two ranks to judge consistency', () => {
-    const single = makeFund({ id: 'single', rankings: { rank1y: 5 } });
-    const context = buildScoringContext([single], onlyWeight({ consistency: 1 }));
-    expect(scoreFund(single, context).percentiles.consistency).toBeUndefined();
-  });
-});
-
-describe('default weights', () => {
-  it('sum to 1 excluding the risk multiplier, so the score is a 0-100 number', () => {
-    const { returns, riskAdjustment, ...rest } = defaultWeights;
-    const total =
-      returns.sixMonth +
-      returns.oneYear +
-      returns.threeYear +
-      returns.fiveYear +
-      Object.values(rest).reduce((sum, w) => sum + w, 0);
-
-    expect(total).toBeCloseTo(1, 6);
-    expect(riskAdjustment).toBeGreaterThan(0);
-  });
-
-  it('weight long horizons above short ones', () => {
-    const { returns } = defaultWeights;
-    const longHorizon = returns.threeYear + returns.fiveYear;
-    const shortHorizon = returns.sixMonth + returns.oneYear;
-    expect(longHorizon).toBeGreaterThan(shortHorizon);
+    expect(describeStrengths(small)).toBe(
+      'Not shortlisted: Assets of ₹120 cr are under the ₹500 cr floor',
+    );
   });
 });
 
 describe('rankFunds', () => {
   it('assigns dense ascending ranks in descending score order', () => {
-    const funds = [
-      makeCoveredFund('low', 5),
-      makeCoveredFund('high', 25),
-      makeCoveredFund('mid', 15),
-      makeCoveredFund('pad1', 10),
-      makeCoveredFund('pad2', 20),
-    ];
+    const ranked = rankFunds(field());
 
-    const ranked = rankFunds(funds, funds, defaultWeights);
-
-    expect(ranked.map((f) => f.id)).toEqual(['high', 'pad2', 'mid', 'pad1', 'low']);
-    expect(ranked.map((f) => f.rank)).toEqual([1, 2, 3, 4, 5]);
-    expect(ranked[0].score).toBeGreaterThanOrEqual(ranked[1].score);
+    expect(ranked.map((fund) => fund.rank)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(ranked[0].id).toBe('field-17');
+    for (let i = 1; i < ranked.length; i++) {
+      expect(ranked[i].score as number).toBeLessThanOrEqual(ranked[i - 1].score as number);
+    }
   });
 
   it('keeps percentiles stable when ranking a subset against the full universe', () => {
-    const universe = makePeerGroup([5, 10, 15, 20, 25], (fund, value) => {
-      fund.returns.oneYear = value;
-    });
+    const universe = field();
+    const full = rankFunds(universe, universe);
+    const subset = rankFunds(universe.slice(0, 3), universe);
 
-    const wholeUniverse = rankFunds(universe, universe, defaultWeights);
-    const subset = rankFunds(universe.slice(0, 2), universe, defaultWeights);
-
-    const target = universe[0].id;
-    expect(subset.find((f) => f.id === target)?.score).toBe(
-      wholeUniverse.find((f) => f.id === target)?.score,
-    );
+    for (const fund of subset) {
+      expect(fund.score).toBe(full.find((f) => f.id === fund.id)!.score);
+    }
   });
 
-  it('breaks score ties deterministically by name', () => {
-    const a = makeCoveredFund('a', 10, { schemeName: 'Bravo Fund' });
-    const b = makeCoveredFund('b', 10, { schemeName: 'Alpha Fund' });
-    const pad = [makeCoveredFund('p1', 5), makeCoveredFund('p2', 15), makeCoveredFund('p3', 20)];
-    const universe = [a, b, ...pad];
+  it('breaks a tie on score by cost, then size, then name', () => {
+    // With cost given no weight, expense ratio cannot move the score, so the
+    // funds tie and the tie-break is all that orders them.
+    const twin = (id: string, overrides: Overrides) =>
+      covered(id, 14, { schemeName: id, ...overrides });
+    const funds = [
+      twin('b-large', { expenseRatio: 1, aum: 9000 }),
+      twin('a-small', { expenseRatio: 1, aum: 2000 }),
+      twin('c-small', { expenseRatio: 1, aum: 2000 }),
+      twin('z-cheap', { expenseRatio: 0.4, aum: 600 }),
+    ];
+    const ranked = rankFunds(funds, funds, { consistency: 1, cost: 0, volatility: 0 });
 
-    const tied = rankFunds(universe, universe, defaultWeights)
-      .filter((f) => f.id === 'a' || f.id === 'b')
-      .map((f) => f.schemeName);
-
-    expect(tied).toEqual(['Alpha Fund', 'Bravo Fund']);
+    expect(ranked.map((fund) => fund.id)).toEqual(['z-cheap', 'b-large', 'a-small', 'c-small']);
   });
 });
 
 describe('shortlistFunds', () => {
-  // Fully covered so the coverage gate does not filter them out — this suite is
-  // about the risk filter, not about missing data.
+  const band = (risk: 'Low' | 'Moderate' | 'High' | 'Very High' | undefined, subCategory: string) =>
+    [10, 12, 14].map((base) =>
+      covered(`${subCategory}-${base}`, base, {
+        subCategory,
+        riskMetrics: risk ? { risk } : {},
+      }),
+    );
+
   const universe = [
-    makeCoveredFund('low', 7, { riskMetrics: { risk: 'Low' } }),
-    makeCoveredFund('mod', 11, { riskMetrics: { risk: 'Moderate' } }),
-    makeCoveredFund('high', 18, { riskMetrics: { risk: 'High' } }),
-    makeCoveredFund('vhigh', 28, { riskMetrics: { risk: 'Very High' } }),
-    makeCoveredFund('unrated', 40),
-    makeCoveredFund('pad1', 9, { riskMetrics: { risk: 'Low' } }),
-    makeCoveredFund('pad2', 13, { riskMetrics: { risk: 'Moderate' } }),
+    ...band('Low', 'Low Band'),
+    ...band('Moderate', 'Moderate Band'),
+    ...band('High', 'High Band'),
+    ...band('Very High', 'Very High Band'),
+    ...band(undefined, 'Unrated Band'),
   ];
 
   it('includes only buckets at or below the stated tolerance', () => {
-    expect(shortlistFunds(universe, 'Low', 10).map((f) => f.id).sort()).toEqual(['low', 'pad1']);
-    expect(shortlistFunds(universe, 'Moderate', 10).map((f) => f.id).sort()).toEqual([
-      'low',
-      'mod',
-      'pad1',
-      'pad2',
-    ]);
+    const risks = (tolerance: 'Low' | 'Moderate' | 'High') =>
+      new Set(shortlistFunds(universe, tolerance, 50).map((fund) => fund.riskMetrics.risk));
+
+    expect(risks('Low')).toEqual(new Set(['Low']));
+    expect(risks('Moderate')).toEqual(new Set(['Low', 'Moderate']));
+    expect(risks('High')).toEqual(new Set(['Low', 'Moderate', 'High']));
   });
 
   it('admits unrated funds only at the widest tolerance', () => {
-    expect(shortlistFunds(universe, 'High', 10).map((f) => f.id)).not.toContain('unrated');
-    expect(shortlistFunds(universe, 'Very High', 10).map((f) => f.id)).toContain('unrated');
+    const unrated = (tolerance: 'High' | 'Very High') =>
+      shortlistFunds(universe, tolerance, 50).filter((fund) => !fund.riskMetrics.risk);
+
+    expect(unrated('High')).toHaveLength(0);
+    expect(unrated('Very High')).toHaveLength(3);
   });
 
   it('explains each pick in peer-relative terms rather than absolute thresholds', () => {
-    const [top] = shortlistFunds(universe, 'Very High', 1);
-    expect(top.reason).toBeTruthy();
-    expect(top.reason).not.toMatch(/\d+%\s*(return|expense)$/);
+    for (const fund of shortlistFunds(universe, 'Very High', 50)) {
+      expect(fund.reason).toMatch(/top \d+% of|Middle of the pack/);
+    }
   });
 
   it('respects the limit', () => {
     expect(shortlistFunds(universe, 'Very High', 2)).toHaveLength(2);
   });
+
+  it('leaves sector and thematic funds out of a cross-category list', () => {
+    const sector = [10, 11, 12, 13, 14, 15].map((base) =>
+      covered(`pharma-${base}`, base + 40, {
+        subCategory: 'Sectoral',
+        sectors: { equitySectors: { Healthcare: 95 } },
+        riskMetrics: { risk: 'Low' },
+      }),
+    );
+    const all = [...universe, ...sector];
+
+    // They rank fine among themselves...
+    expect(rankFunds(sector, all)).toHaveLength(6);
+    // ...and are not offered next to diversified funds.
+    expect(shortlistFunds(all, 'Very High', 50).some((fund) => fund.subCategory === 'Sectoral')).toBe(
+      false,
+    );
+  });
+});
+
+describe('trackers', () => {
+  /** Same-index trackers: returns differ by hundredths, which is the point. */
+  const tracker = (id: string, overrides: Overrides = {}) =>
+    makeFund({
+      id,
+      schemeName: `${id} Nifty 50 Index Fund Direct Growth`,
+      subCategory: 'Large Cap',
+      benchmarkName: 'NIFTY 50 Total Return Index',
+      aum: 2000,
+      expenseRatio: 0.2,
+      returns: { oneYear: 10, threeYear: 12 },
+      ...overrides,
+    });
+
+  const trackers = [
+    tracker('cheap', { expenseRatio: 0.1, returns: { oneYear: 10.1, threeYear: 12.1 } }),
+    tracker('middling'),
+    tracker('dear', { expenseRatio: 0.6, returns: { oneYear: 9.6, threeYear: 11.6 } }),
+  ];
+
+  const activeFunds = [20, 25, 30].map((base) =>
+    covered(`active-${base}`, base, { subCategory: 'Large Cap' }),
+  );
+
+  const universe = [...trackers, ...activeFunds];
+  const context = buildScoringContext(universe);
+
+  it('are ranked against funds on the same index, not against active funds', () => {
+    const breakdown = scoreFund(trackers[0], context);
+
+    expect(breakdown.kind).toBe('tracker');
+    expect(breakdown.peerGroup).toBe('NIFTY 50 index');
+    expect(breakdown.peerCount).toBe(3);
+    // Every active fund returns twice as much; it must not matter.
+    expect(breakdown.measuredScore).toBeGreaterThan(80);
+    expect(scoreFund(activeFunds[0], context).peerCount).toBe(3);
+  });
+
+  it('are scored on tracking and cost only', () => {
+    const breakdown = scoreFund(trackers[1], context);
+    expect(Object.keys(breakdown.percentiles).sort()).toEqual(['cost', 'tracking1y', 'tracking3y']);
+
+    // Volatility is the index's, not the fund's. Reporting one changes nothing.
+    const withVolatility = trackers.map((fund) =>
+      fund.id === 'dear' ? { ...fund, ratios: { standardDeviation: 2 } } : fund,
+    );
+    const rescored = scoreFund(
+      withVolatility[2],
+      buildScoringContext([...withVolatility, ...activeFunds]),
+    );
+    expect(rescored.score).toBe(scoreFund(trackers[2], context).score);
+  });
+
+  it('put the cheaper, closer tracker first', () => {
+    const order = rankFunds(trackers, universe).map((fund) => fund.id);
+    expect(order).toEqual(['cheap', 'middling', 'dear']);
+  });
+
+  it('need only one year of history', () => {
+    const young = tracker('young', { returns: { oneYear: 10 } });
+    expect(scoreFund(young, buildScoringContext([...universe, young])).exclusions).toEqual([]);
+  });
+
+  it('drop a fund whose return says it is not tracking that index', () => {
+    const stray = tracker('stray', { returns: { oneYear: 14, threeYear: 12 } });
+    const strayContext = buildScoringContext([...universe, stray]);
+    const breakdown = scoreFund(stray, strayContext);
+
+    expect(breakdown.score).toBeNull();
+    expect(breakdown.exclusions).toEqual([
+      expect.stringMatching(/^1Y return is \d\.\d points above the other NIFTY 50 index funds/),
+    ]);
+    expect(scoreFund(trackers[1], strayContext).exclusions).toEqual([]);
+  });
+
+  it('allow a wider gap when the index itself moved a long way', () => {
+    // Silver returned about 65% in a year. A fund 2.4 points off that is
+    // tracking it; the same gap on a 10% return is not.
+    const silver = (id: string, oneYear: number) =>
+      makeFund({
+        id,
+        schemeName: `${id} Silver ETF FoF Direct Growth`,
+        subCategory: 'Silver',
+        aum: 2000,
+        expenseRatio: 0.3,
+        returns: { oneYear },
+      });
+    const funds = [silver('a', 65), silver('b', 65.2), silver('c', 64.8), silver('wide', 67.4)];
+    const silverContext = buildScoringContext(funds);
+
+    expect(scoreFund(funds[3], silverContext).exclusions).toEqual([]);
+
+    const stray = tracker('stray', { returns: { oneYear: 12.4, threeYear: 12 } });
+    expect(scoreFund(stray, buildScoringContext([...universe, stray])).score).toBeNull();
+  });
+
+  it('say why when there is no 1Y return to check the tracking with', () => {
+    // Three years of history, so not new, but nothing to compare over one year.
+    // It used to get no score and no reason, and so passed every gate.
+    const blank = tracker('blank', { returns: { threeYear: 12 } });
+    const breakdown = scoreFund(blank, buildScoringContext([...universe, blank]));
+
+    expect(breakdown.score).toBeNull();
+    expect(breakdown.exclusions[0]).toMatch(/No 1Y return is published/);
+  });
+
+  it('cannot be ranked without knowing the index', () => {
+    const unlabelled = [1, 2, 3].map((n) => tracker(`unlabelled-${n}`, { benchmarkName: null }));
+    const breakdown = scoreFund(unlabelled[0], buildScoringContext(unlabelled));
+
+    expect(breakdown.peerGroup).toBe('Large Cap index (benchmark unknown)');
+    expect(breakdown.score).toBeNull();
+    expect(breakdown.exclusions[0]).toMatch(/benchmark is not published/);
+  });
+
+  it('are screened out when alone on an index or too small', () => {
+    const pair = [tracker('one'), tracker('two', { aum: 40 })];
+    const pairContext = buildScoringContext(pair);
+
+    expect(scoreFund(pair[0], pairContext).exclusions).toEqual([
+      'Only 2 comparable funds (NIFTY 50 index), too few for a rank to mean much',
+    ]);
+    expect(scoreFund(pair[1], pairContext).exclusions).toContain(
+      'Assets of ₹40 cr are under the ₹100 cr floor',
+    );
+  });
 });
 
 describe('calculateFundScore', () => {
   it('matches the context-based path for a single fund', () => {
-    const funds = makePeerGroup([5, 10, 15], (fund, value) => {
-      fund.returns.oneYear = value;
-    });
-
+    const funds = field();
     const viaContext = scoreFund(funds[1], buildScoringContext(funds, defaultWeights)).score;
+
+    expect(viaContext).not.toBeNull();
     expect(calculateFundScore(funds[1], funds, defaultWeights)).toBe(viaContext);
   });
 });

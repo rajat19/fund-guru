@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useMutualFunds, useSyncMutualFunds, MutualFundsFilters } from '@/hooks/useMutualFunds';
 import { useAuth } from '@/hooks/useAuth';
 import { useFundScores } from '@/hooks/useFundScores';
-import { rankFundsWithContext, shortlistFunds } from '@/utils/scoringEngine';
+import { acrossCategories, rankFundsWithContext, shortlistFunds } from '@/utils/scoringEngine';
 import { MutualFund, RiskLevel } from '@/types/mutualFund';
 import { FundCard } from './FundCard';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -87,7 +87,7 @@ export function Dashboard() {
   const topByCategory = useMemo(() => {
     const rankInCategory = (category: MutualFund['category']) =>
       rankFundsWithContext(
-        universe.filter((fund) => fund.category === category),
+        acrossCategories(universe).filter((fund) => fund.category === category),
         context,
       ).slice(0, 3);
 
@@ -149,8 +149,9 @@ export function Dashboard() {
               Mutual Fund <span className="text-gradient">Screener</span>
             </h1>
             <p className="text-lg md:text-xl text-muted-foreground max-w-3xl mx-auto font-medium">
-              Rank Indian direct-plan mutual funds against their own sub-category on returns, cost,
-              and risk-adjusted metrics. Screening data, not investment advice.
+              Screen Indian direct-plan mutual funds through explicit gates, then rank what is left
+              against comparable funds on consistency, cost and volatility. Screening data, not
+              investment advice.
             </p>
             <div className="flex flex-wrap justify-center gap-6 pt-6">
               <div className="flex items-center gap-2 text-sm">
@@ -159,7 +160,7 @@ export function Dashboard() {
               </div>
               <div className="flex items-center gap-2 text-sm">
                 <Target className="h-4 w-4 text-secondary" />
-                <span>Risk-adjusted metrics</span>
+                <span>Explicit screening gates</span>
               </div>
               <div className="flex items-center gap-2 text-sm">
                 <PieChart className="h-4 w-4 text-accent" />
@@ -438,8 +439,8 @@ export function Dashboard() {
                 ))}
                 {topByCategory[category].length === 0 && (
                   <EmptyState to={`/explorer?category=${category}&minTrackRecordYears=0`}>
-                    No {category.toLowerCase()} fund has enough data to be ranked against its peers
-                    (metric coverage, peer-group size and history), so none is listed.
+                    No {category.toLowerCase()} fund passed every screening gate (history, size,
+                    cost and standing against its peers), so none is listed.
                   </EmptyState>
                 )}
               </CardContent>
